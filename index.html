@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Prueba de las apps de notas · IFN (prototipo)</title>
+<style>
+  :root { --navy:#1F3A5F; --oro:#C9A227; --fondo:#F5F6F8; --texto:#1E2430; --gris:#5B6474; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Segoe UI", Roboto, Arial, sans-serif; background:var(--fondo); color:var(--texto); line-height:1.5; }
+  header { background:var(--navy); color:#fff; padding:22px 20px 18px; border-bottom:4px solid var(--oro); }
+  header h1 { margin:0; font-size:22px; }
+  header p { margin:6px 0 0; opacity:.85; font-size:14px; }
+  main { max-width:760px; margin:0 auto; padding:20px; }
+  .aviso { background:#FFF8E1; border:1px solid #F2D27A; border-radius:8px; padding:14px 16px; margin-bottom:20px; font-size:15px; }
+  .aviso b { display:block; margin-bottom:4px; }
+  .apps { display:grid; gap:16px; grid-template-columns:1fr; }
+  @media (min-width:640px) { .apps { grid-template-columns:1fr 1fr; } }
+  .tarjeta { background:#fff; border:1px solid #DDE2EA; border-radius:10px; padding:18px; display:flex; flex-direction:column; }
+  .tarjeta h2 { margin:0 0 6px; font-size:18px; color:var(--navy); }
+  .tarjeta p { margin:0 0 10px; color:var(--gris); font-size:14px; }
+  .tarjeta ol { margin:0 0 14px; padding-left:20px; font-size:14px; }
+  .boton { margin-top:auto; display:block; text-align:center; background:var(--navy); color:#fff; text-decoration:none; font-weight:600; padding:13px; border-radius:8px; font-size:16px; }
+  .boton:hover { background:#16304F; }
+  h3 { color:var(--navy); margin:28px 0 8px; font-size:17px; }
+  .archivos { background:#fff; border:1px solid #DDE2EA; border-radius:10px; padding:6px 18px; }
+  .archivos li { margin:10px 0; font-size:14px; }
+  .archivos a { color:var(--navy); font-weight:600; }
+  footer { text-align:center; color:var(--gris); font-size:12px; padding:24px 20px 32px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Apps de notas del IFN · versión de prueba</h1>
+  <p>Prototipo de la Asociación de Padres de Familia (APF) del Instituto Fermín Naudeau</p>
+</header>
+<main>
+  <div class="aviso">
+    <b>Todo aquí es de prueba y con datos inventados.</b>
+    Ningún nombre ni nota es de un alumno real. Lo que usted escriba se queda solo en este navegador:
+    no se envía a nadie, ni a la APF ni a ningún servidor. Solo se baja un archivo a su computadora si usted
+    lo pide con un botón de descargar.
+  </div>
+
+  <div class="apps">
+    <section class="tarjeta">
+      <h2>App para profesores</h2>
+      <p>Pasar lista y anotar las notas de cada evaluación, alumno por alumno. Funciona en computadora y en celular.</p>
+      <ol>
+        <li>Pulse <b>Solo quiero probar</b> (no hace falta crear clave).</li>
+        <li>Se abre el salón de práctica 8° A con 12 alumnos inventados.</li>
+        <li>Pruebe <b>Pasar lista</b> y <b>Anotar notas</b>.</li>
+      </ol>
+      <a class="boton" href="app-profesores.html">Abrir la app para profesores</a>
+    </section>
+
+    <section class="tarjeta">
+      <h2>Sistema de secretaría</h2>
+      <p>Junta las planillas de los profesores, avisa qué falta o qué está mal y arma las boletas del trimestre. Para usar en computadora.</p>
+      <ol>
+        <li>Pulse <b>Probar con datos de ejemplo</b>.</li>
+        <li>Mire los avisos de errores puestos a propósito.</li>
+        <li>Elija el trimestre y revise las boletas.</li>
+      </ol>
+      <a class="boton" href="sistema-secretaria.html">Abrir el sistema de secretaría</a>
+    </section>
+  </div>
+
+  <h3>Archivos de ejemplo (opcionales)</h3>
+  <p style="font-size:14px;color:var(--gris);margin-top:0">No hacen falta para probar: los botones de prueba ya cargan todo. Sirven si quiere ver cómo son los Excel o cargarlos usted misma en el sistema de secretaría.</p>
+  <ul class="archivos">
+    <li><a href="ejemplos/lista-maestra-ejemplo.xlsx" download>Lista maestra de ejemplo</a> · alumnos y materias inventados</li>
+    <li><a href="ejemplos/planilla-profesor-ejemplo-7A-matematicas.xlsx" download>Planilla de un profesor</a> · así recibe cada profesor su lista (7° A, Matemáticas)</li>
+    <li><a href="ejemplos/planillas-profesores-ejemplo-II-trimestre.zip" download>18 planillas llenas hasta el II trimestre</a> · en un .zip; hay que descomprimirlo antes de cargarlas</li>
+  </ul>
+</main>
+<footer>Prototipo para revisión de la Dirección · Todos los datos son ficticios</footer>
+</body>
+</html>
