@@ -188,7 +188,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   const PRIMERA_FILA = 10;
   const TRIM = ['I Trimestre', 'II Trimestre', 'III Trimestre'];
   // decimales: 'cortar' (como sale en el boletín actual del IFN: 4.57 queda 4.5) o 'redondear' (4.57 queda 4.6)
-  const ESCALA_DEF = { min: 1.0, max: 5.0, aprobatoria: 3.0, decimales: 'cortar' };
+  // habitosS: true = el rubro de hábitos que no viene marcado sale con S (se da por hecho que el alumno cumple;
+  // el consejero solo cambia a quien necesite R o X). false = queda en blanco para llenarlo a mano.
+  const ESCALA_DEF = { min: 1.0, max: 5.0, aprobatoria: 3.0, decimales: 'cortar', habitosS: true };
 
   // ---------- utilidades ----------
   function valor(cell) {
@@ -719,7 +721,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const tieneMats = (materiasPorGrupo.get(g) || new Map()).size > 0;
       if (!tieneMats) continue;
       const h = habPorGrupo.get(g);
-      if (!h) { problemas.push({ tipo: 'aviso', msg: `No llegaron los hábitos y actitudes ni las observaciones de ${info.grupo}${info.consejero ? ` (consejero: ${info.consejero})` : ''}. Las boletas de ese grupo salen con esa parte en blanco, para llenarla a mano.` }); continue; }
+      if (!h) { problemas.push({ tipo: 'aviso', msg: `No llegaron los hábitos y actitudes ni las observaciones de ${info.grupo}${info.consejero ? ` (consejero: ${info.consejero})` : ''}. ${esc.habitosS ? 'Las boletas de ese grupo salen con S en todos los hábitos y sin observaciones. Si el consejero tiene cambios, que envíe su planilla.' : 'Las boletas de ese grupo salen con esa parte en blanco, para llenarla a mano.'}` }); continue; }
+      if (esc.habitosS) continue; // lo que no venga marcado sale con S
       const sinHab = info.alumnos.filter(a => { const r = h.porCodigo.get(a.codigo); return !r || !r.hab[T - 1] || r.hab[T - 1].some(x => !x); });
       if (sinHab.length) problemas.push({ tipo: 'aviso', archivo: h.archivo, msg: `Hábitos de ${info.grupo} del ${TRIM[T - 1]}: ${sinHab.length === info.alumnos.length ? 'no vienen llenos para ningún alumno' : `incompletos para ${sinHab.map(a => `${a.apellidos}, ${a.nombres}`).join('; ')}`}.` });
     }
@@ -753,7 +756,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const finales = filas.map(f => f.final);
         const promFinal = T === 3 && finales.every(x => typeof x === 'number') ? promedio(finales, modo) : null;
         const rh = hab && hab.porCodigo.get(a.codigo);
-        const habitos = [0, 1, 2].map(t => (rh && t < T ? rh.hab[t] || [] : []));
+        const habitos = [0, 1, 2].map(t => {
+          if (t >= T) return [];
+          const v = (rh && rh.hab[t]) || [];
+          return esc.habitosS ? HABITOS.map((_, k) => v[k] || 'S') : v;
+        });
         const observaciones = [0, 1, 2].map(t => (rh && t < T ? rh.obs[t] || '' : ''));
         boletas.push({ alumno: a, grupo: info.grupo, turno: info.turno, plan: info.plan, consejero: info.consejero || (hab ? hab.consejero : ''),
           trimestre: T, filas, promTrim, promFinal, aprobatoria: esc.aprobatoria, ausTrim, tarTrim, conAus, habitos, observaciones, conHabitos: !!rh });
@@ -1187,36 +1194,34 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     'Autod. y conf. en sí mismo', 'Iniciativa', 'Cooperación', 'Respeto a la propiedad ajena', 'Modales',
     'Orden y aseo', 'Empleo del tiempo libre'];
   const MAX_OBS = 140;
+  // Todos los alumnos empiezan con S en cada rubro: el consejero solo cambia a quien necesite R o X.
   function habitosDe(st, salon, idx, trim) {
     const T = trim || st.trimestre;
     st.habitos = st.habitos || {};
     const porSalon = st.habitos[salon.id] = st.habitos[salon.id] || {};
     const porTrim = porSalon[T] = porSalon[T] || {};
-    const r = porTrim[idx] = porTrim[idx] || { h: HABITOS.map(() => null), obs: '' };
-    while (r.h.length < HABITOS.length) r.h.push(null);
+    const r = porTrim[idx] = porTrim[idx] || { h: HABITOS.map(() => 'S'), obs: '' };
+    while (r.h.length < HABITOS.length) r.h.push('S');
+    r.h = r.h.map(x => (['S', 'R', 'X'].includes(x) ? x : 'S'));
     return r;
   }
-  function ponerHabito(st, salon, idx, k, v) { const r = habitosDe(st, salon, idx); r.h[k] = ['S', 'R', 'X'].includes(v) ? v : null; }
+  function ponerHabito(st, salon, idx, k, v) { const r = habitosDe(st, salon, idx); r.h[k] = ['S', 'R', 'X'].includes(v) ? v : 'S'; }
   function ponerObs(st, salon, idx, txt) { habitosDe(st, salon, idx).obs = String(txt || '').replace(/\s+/g, ' ').trim().slice(0, MAX_OBS); }
-  function habitosCompletos(st, salon, idx, trim) { return habitosDe(st, salon, idx, trim).h.every(x => x); }
-  // Pone S en los rubros vacíos de todos los alumnos (no cambia lo que ya marcó)
-  function llenarConS(st, salon) {
-    let n = 0;
-    salon.alumnos.forEach((a, i) => { const r = habitosDe(st, salon, i); r.h.forEach((x, k) => { if (!x) { r.h[k] = 'S'; n++; } }); });
-    return n;
-  }
+  function todoS(st, salon, idx) { habitosDe(st, salon, idx).h = HABITOS.map(() => 'S'); }
+  function cambiosHabitos(st, salon, idx, trim) { return habitosDe(st, salon, idx, trim).h.filter(x => x !== 'S').length; }
   function resumenHabitos(st, salon, trim) {
-    const listos = salon.alumnos.filter((a, i) => habitosCompletos(st, salon, i, trim)).length;
+    const conCambios = salon.alumnos.filter((a, i) => cambiosHabitos(st, salon, i, trim) > 0).length;
     const conObs = salon.alumnos.filter((a, i) => habitosDe(st, salon, i, trim).obs).length;
-    return { listos, conObs, total: salon.alumnos.length };
+    return { conCambios, conObs, total: salon.alumnos.length };
   }
+  // Del I trimestre hasta el que está anotando van todos los rubros (S si no los cambió); los siguientes, vacíos.
   function datosHabitosExcel(st, salon) {
     return {
       grupo: salon.grupo, profesor: st.profesor, anio: st.anio, trimestre: st.trimestre, practica: salon.practica,
       filas: salon.alumnos.map((a, i) => ({
         codigo: a.codigo || '', nombre: nombreCompleto(a),
-        hab: [1, 2, 3].map(t => (((st.habitos || {})[salon.id] || {})[t] || {})[i] ? habitosDe(st, salon, i, t).h.slice() : []),
-        obs: [1, 2, 3].map(t => ((((st.habitos || {})[salon.id] || {})[t] || {})[i] || {}).obs || ''),
+        hab: [1, 2, 3].map(t => (t <= st.trimestre ? habitosDe(st, salon, i, t).h.slice() : [])),
+        obs: [1, 2, 3].map(t => (t <= st.trimestre ? habitosDe(st, salon, i, t).obs || '' : '')),
       })),
     };
   }
@@ -1341,7 +1346,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     fijarReloj, iso, deIso, hoy, sumarDias, fechaLarga, fechaCorta, DIAS, DIAS_C, normalizar, trimDeFecha, tieneClase,
     diasDeClase, pasarLista, marcarAlumno, marcarSinClase, listaDelDia, asistenciaDe, ausenciasAlumno, resumenAsistencia,
     fechaEvalDe, ponerFechaEval, datosAsistenciaExcel, tardanzasAlumno, estadoAlumnoDia, aUnDecimal,
-    HABITOS, MAX_OBS, habitosDe, ponerHabito, ponerObs, habitosCompletos, llenarConS, resumenHabitos, datosHabitosExcel, salonesConsejero,
+    HABITOS, MAX_OBS, habitosDe, ponerHabito, ponerObs, todoS, cambiosHabitos, resumenHabitos, datosHabitosExcel, salonesConsejero,
   };
 });
 
@@ -1855,7 +1860,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       ${ra.muchas.length ? `<div class="caja av"><b>Han faltado mucho (${ra.umbral} o más ausencias)</b>${ra.muchas.map(x => `Nº ${x.idx + 1} ${esc(L.nombreCompleto(s.alumnos[x.idx]))}: ${x.aus}`).join('<br>')}</div>` : ''}
       <table class="tabla"><tr><th>Nº</th><th>Alumno</th><th class="c">Aus.</th><th class="c">Tar.</th><th class="c">Nota</th></tr>${filas.map(f => `<tr><td>${f.i + 1}</td><td>${esc(L.nombreCompleto(f.a))}</td><td class="c"${f.aus >= ra.umbral ? ' style="color:var(--dambar);font-weight:800"' : ''}>${f.aus}</td><td class="c">${f.tar}</td><td class="c" style="font-weight:800${f.n.valor !== null && f.n.valor < st.escala.aprobatoria ? ';color:var(--rojo)' : ''}">${f.n.valor === null ? '—' : L.fmt(f.n.valor)}</td></tr>`).join('')}</table>
       <p class="peque">Aus.: ausencias. Tar.: tardanzas. Son de ${ra.dias} días de clase de este trimestre y viajan en la hoja «Asistencia» del Excel.</p>
-      ${rh ? `<div class="caja ${rh.listos === rh.total ? 'ok' : 'av'}"><b>Hábitos y actitudes: ${rh.listos} de ${rh.total} alumnos listos</b>Usted es consejero(a) de este grupo: el Excel lleva también la hoja «Hábitos» con las observaciones.</div>` : ''}
+      ${rh ? `<div class="caja ok"><b>Hábitos y actitudes: ${rh.conCambios ? `todos con S menos ${rh.conCambios === 1 ? '1 alumno' : rh.conCambios + ' alumnos'}` : 'todos con S'}</b>Usted es consejero(a) de este grupo: el Excel lleva también la hoja «Hábitos» con las observaciones.</div>` : ''}
       <p class="peque">Archivo: ${esc(L.nombreExcel(st, s))}${s.origen === 'planilla' ? '. Es la misma planilla de secretaría, con la nota del trimestre, las ausencias y las tardanzas ya puestas.' : ''}</p>
       ${btn('Pasar las notas al SIACE', 'verSiace', { c: 'pri', d: s.id, dis: !r.pctOk, s: 'Una por una, marcando las que ya copió' })}
       ${btn('Enviar el Excel por WhatsApp o correo', 'compartirExcel', { d: s.id, dis: !r.pctOk })}
@@ -1893,11 +1898,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const grupos = []; const vistos = new Set();
       st.salones.forEach(x => { if (!vistos.has(x.grupo)) { vistos.add(x.grupo); grupos.push(x); } });
       return `${cab('Hábitos y observaciones', '¿De qué grupo es consejero(a)?')}<main>
-        <p class="ayuda">El profesor consejero pone en la boleta los hábitos y actitudes de cada alumno (S, R o X) y una observación por trimestre. Elija su grupo. Si no es consejero(a) de ningún grupo, no tiene que hacer nada aquí.</p>
+        <p class="ayuda">El profesor consejero pone en la boleta los hábitos y actitudes de cada alumno y una observación por trimestre. Todos empiezan con S (Satisfactorio): usted solo cambia a quien necesite R o X. Elija su grupo. Si no es consejero(a) de ningún grupo, no tiene que hacer nada aquí.</p>
         ${grupos.map(x => btn(`${esc(L.etiquetaSalon(x))}`, 'elegirConsejero', { c: 'izq', d: x.id, s: `${x.alumnos.length} alumnos · lista de ${esc(x.materia)}` })).join('')}
       </main>`;
     }
-    if (cons.length > 1 && !ui.salonId) return `${cab('Hábitos y observaciones', T())}<main>${cons.map(x => { const r = L.resumenHabitos(st, x); return btn(esc(L.etiquetaSalon(x)), 'habSalon', { c: 'izq' + (r.listos === r.total ? ' verde' : ''), d: x.id, s: `${r.listos} de ${r.total} alumnos listos` }); }).join('')}${btn('Soy consejero(a) de otro grupo', 'otroConsejero')}</main>`;
+    if (cons.length > 1 && !ui.salonId) return `${cab('Hábitos y observaciones', T())}<main>${cons.map(x => { const r = L.resumenHabitos(st, x); return btn(esc(L.etiquetaSalon(x)), 'habSalon', { c: 'izq', d: x.id, s: r.conCambios ? `${r.conCambios} alumno(s) con R o X` : 'Todos con S' }); }).join('')}${btn('Soy consejero(a) de otro grupo', 'otroConsejero')}</main>`;
     return P.habSalon();
   };
   P.habSalon = () => {
@@ -1906,9 +1911,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     ui.salonId = s.id;
     const r = L.resumenHabitos(st, s);
     return `${cab('Hábitos y observaciones', `${L.etiquetaSalon(s)} · ${T()}`)}<main>
-      <div class="caja ${r.listos === r.total ? 'ok' : ''}"><b>${r.listos} de ${r.total} alumnos listos</b>${r.conObs} con observación. Toque un alumno para marcar sus hábitos.</div>
-      ${r.listos < r.total ? btn('Poner S (Satisfactorio) en lo que falta', 'llenarS', { s: 'A todos los alumnos. Luego cambia solo los que no son S. No borra lo que ya marcó.' }) : ''}
-      <div class="lista">${s.alumnos.map((a, i) => { const h = L.habitosDe(st, s, i); const ok = h.h.every(x => x); const noS = h.h.filter(x => x && x !== 'S').length; return `<div class="r${ok ? '' : ' falta'}" data-a="habAlumno" data-d="${i}"><span class="i">${i + 1}</span><span class="t">${esc(L.nombreCompleto(a))}${h.obs ? ' ✎' : ''}</span><span class="est">${ok ? (noS ? `${noS} con R o X` : 'Todo S') : 'Falta'}</span></div>`; }).join('')}</div>
+      <div class="caja ok"><b>Todos empiezan con S (Satisfactorio)</b>Toque solo a los alumnos que necesiten R o X, o una observación. ${r.conCambios ? `Ya cambió ${r.conCambios === 1 ? '1 alumno' : r.conCambios + ' alumnos'}.` : 'Todavía no ha cambiado a nadie.'}${r.conObs ? ` ${r.conObs} con observación.` : ''}</div>
+      <div class="lista">${s.alumnos.map((a, i) => { const h = L.habitosDe(st, s, i); const noS = h.h.filter(x => x !== 'S').length; return `<div class="r${noS ? ' tarde' : ''}" data-a="habAlumno" data-d="${i}"><span class="i">${i + 1}</span><span class="t">${esc(L.nombreCompleto(a))}${h.obs ? ' ✎' : ''}</span><span class="est">${noS ? `${noS} con R o X` : 'Todo S'}</span></div>`; }).join('')}</div>
       <p class="peque">Esto viaja a secretaría en la hoja «Hábitos» del Excel de ${esc(s.materia)} de este grupo («Fin del trimestre»).</p>
       ${cons.length > 1 ? btn('Ver mis otros grupos', 'habitosGrupos') : btn('Soy consejero(a) de otro grupo también', 'otroConsejero')}
     </main>`;
@@ -1918,9 +1922,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const i = ui.idx, a = s.alumnos[i], h = L.habitosDe(st, s, i);
     return `${cab(`Nº ${i + 1} de ${s.alumnos.length}`, `${L.etiquetaSalon(s)} · Hábitos · ${T()}`)}<main>
       <div class="nombre">${esc(L.nombreCompleto(a))}</div>
-      <p class="peque">S = Satisfactorio · R = Regular · X = No satisface</p>
+      <p class="peque">Todo empieza en S. Toque R (Regular) o X (No satisface) solo donde haga falta.</p>
       <div class="habs">${L.HABITOS.map((nom, k) => `<div class="hab"><span class="hn">${esc(nom)}</span>${['S', 'R', 'X'].map(v => `<button class="hv${h.h[k] === v ? ' on ' + v : ''}" data-a="ponerHab" data-d="${k}|${v}" aria-label="${esc(nom)}: ${VAL_HAB[v]}">${v}</button>`).join('')}</div>`).join('')}</div>
-      ${btn('Todo S en este alumno', 'todoS', { s: 'Solo en los rubros que faltan' })}
+      ${h.h.some(x => x !== 'S') ? btn('Volver todo a S', 'todoS', { s: 'Quita las R y X de este alumno' }) : ''}
       <label for="obs">Observación del ${T()} (opcional)</label>
       <textarea id="obs" maxlength="${L.MAX_OBS}" style="min-height:90px" placeholder="Ejemplo: Participa con entusiasmo en clase.">${esc(h.obs)}</textarea>
       <p class="peque">Sale en la boleta, en el renglón del trimestre. Hasta ${L.MAX_OBS} letras.</p>
@@ -1958,7 +1962,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     ${sesion.demo ? '' : btn('Cambiar mi clave', 'cambiarClave')}
     ${sesion.demo ? '' : btn('Sacar un código de rescate nuevo', 'nuevoCodigo', { s: 'Si perdió el papel donde lo anotó' })}
     <hr>
-    <div class="caja"><b>Cómo se usa</b>1. En «Mis salones» cargue la lista de cada salón y marque qué días le da clase (una vez al año).<br>2. Cada clase, toque «Pasar lista» y marque solo a los que faltaron. Si se le olvida, ese día quedan todos presentes y lo corrige después.<br>3. En «Mis evaluaciones» ponga las evaluaciones del trimestre y su porcentaje.<br>4. Después de calificar, toque «Anotar notas», elija la evaluación, el grado, la sección y el día en que se hizo, y ponga la nota de cada alumno. La app le avisa si ese alumno faltó ese día.<br>5. Si es consejero(a) de un grupo, en «Hábitos y observaciones» marque S, R o X en cada rubro y escriba la observación del trimestre.<br>6. Al final, en «Fin del trimestre», vea la nota final y las ausencias de cada alumno, páselas al SIACE o arme el Excel.<br><br><b>Anota fácil aquí, pasa rápido allá.</b></div>
+    <div class="caja"><b>Cómo se usa</b>1. En «Mis salones» cargue la lista de cada salón y marque qué días le da clase (una vez al año).<br>2. Cada clase, toque «Pasar lista» y marque solo a los que faltaron. Si se le olvida, ese día quedan todos presentes y lo corrige después.<br>3. En «Mis evaluaciones» ponga las evaluaciones del trimestre y su porcentaje.<br>4. Después de calificar, toque «Anotar notas», elija la evaluación, el grado, la sección y el día en que se hizo, y ponga la nota de cada alumno. La app le avisa si ese alumno faltó ese día.<br>5. Si es consejero(a) de un grupo, en «Hábitos y observaciones» todos empiezan con S: cambie solo a quien necesite R o X y escriba la observación cuando haga falta.<br>6. Al final, en «Fin del trimestre», vea la nota final y las ausencias de cada alumno, páselas al SIACE o arme el Excel.<br><br><b>Anota fácil aquí, pasa rápido allá.</b></div>
     ${btn('Abrir el salón de práctica', 'probar', { s: 'Con nombres inventados, para aprender sin miedo' })}
     ${sesion.demo ? '' : btn('Borrar mi entrada de este aparato', 'borrarTodo', { c: 'peligro' })}
   </main>`;
@@ -2410,14 +2414,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     habSalon(d) { ir('habSalon', { salonId: d }); },
     habAlumno(d) { ir('habAlumno', { idx: Number(d) }); },
     ponerHab(d) { const [k, v] = String(d).split('|'); leerObs(); L.ponerHabito(st, salon(ui.salonId), ui.idx, Number(k), v); guardar(); const y = window.scrollY; pintar(); window.scrollTo(0, y); },
-    todoS() { leerObs(); const s = salon(ui.salonId); const h = L.habitosDe(st, s, ui.idx); h.h.forEach((x, k) => { if (!x) h.h[k] = 'S'; }); guardar(); pintar(); },
+    todoS() { leerObs(); L.todoS(st, salon(ui.salonId), ui.idx); guardar(); pintar(); },
     habSiguiente() { leerObs(); guardar(); reemplazar('habAlumno', { idx: ui.idx + 1 }); },
     habAnterior() { leerObs(); guardar(); reemplazar('habAlumno', { idx: ui.idx - 1 }); },
     habTerminar() { leerObs(); guardar(); volver(); },
-    llenarS() {
-      modal('¿Poner S en lo que falta?', 'Se pone S (Satisfactorio) en cada rubro vacío de todos los alumnos. Lo que ya marcó no cambia. Después cambie solo los que llevan R o X.', [{ t: 'Sí, poner S', a: 'llenarSSi', c: 'pri' }, { t: 'Cancelar', a: 'cerrarModal' }]);
-    },
-    llenarSSi() { const n = L.llenarConS(st, salon(ui.salonId)); guardar(); cerrarModal(); pintar(); toast(n ? 'Listo: S en lo que faltaba' : 'Ya estaba todo marcado'); },
     umbral(d) { leerAjustes(); st.umbralAus = Number(d); guardar(); pintar(); },
     bloqueoMin(d) { leerAjustes(); st.bloqueoMin = Number(d); guardar(); pintar(); },
     tecla(d) { tecla(d); },
