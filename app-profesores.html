@@ -101,6 +101,15 @@ hr{border:0;border-top:1px solid var(--linea);margin:18px 0}
 .codigo{font-size:1.9em;font-weight:800;letter-spacing:.08em;text-align:center;background:#fff;border:3px dashed var(--azul);border-radius:16px;padding:16px 8px;margin:8px 0 14px}
 .perfil{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 .aviso-prueba{background:var(--ambar);color:var(--dambar);text-align:center;font-weight:700;font-size:.85em;padding:6px}
+.lista .r.tarde{background:var(--ambar)}
+.lista .r.tarde .ck{color:var(--dambar);font-size:.95em}
+.lista .r .ck{white-space:nowrap}
+.habs{background:#fff;border:2px solid var(--linea);border-radius:16px;overflow:hidden;margin-bottom:12px}
+.hab{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--linea)}
+.hab:last-child{border-bottom:0}
+.hab .hn{flex:1;font-weight:600;font-size:.9em}
+.hv{width:50px;height:46px;border-radius:12px;border:2px solid var(--linea);background:#fff;font-size:1.15em;font-weight:800;color:var(--gris);cursor:pointer;font-family:inherit}
+.hv.on{color:#fff}.hv.on.S{background:var(--verde);border-color:var(--verde)}.hv.on.R{background:#B7791F;border-color:#B7791F}.hv.on.X{background:var(--rojo);border-color:var(--rojo)}
 input[type=date]{width:100%;font-size:1.05em;padding:12px;border:2px solid var(--linea);border-radius:14px;font-family:inherit;color:var(--navy);background:#fff}
 </style>
 </head>
@@ -169,10 +178,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   'use strict';
 
   const FORMATO = 'IFN-NOTAS-1';
-  const FORMATO_ASIST = 'IFN-ASIST-1';
+  const FORMATO_ASIST = 'IFN-ASIST-2'; // la versión 1 (solo ausencias) se sigue leyendo
+  const FORMATO_HAB = 'IFN-HAB-1';
+  // Rubros de "Hábitos y actitudes" del boletín de calificaciones (formato MEDUCA que usa el IFN)
+  const HABITOS = ['Responsabilidad', 'Puntualidad', 'Honradez', 'Conciencia cívica', 'Organización del trabajo',
+    'Autod. y conf. en sí mismo', 'Iniciativa', 'Cooperación', 'Respeto a la propiedad ajena', 'Modales',
+    'Orden y aseo', 'Empleo del tiempo libre'];
+  const VALORES_HAB = { S: 'Satisfactorio', R: 'Regular', X: 'No satisface' };
   const PRIMERA_FILA = 10;
   const TRIM = ['I Trimestre', 'II Trimestre', 'III Trimestre'];
-  const ESCALA_DEF = { min: 1.0, max: 5.0, aprobatoria: 3.0 };
+  // decimales: 'cortar' (como sale en el boletín actual del IFN: 4.57 queda 4.5) o 'redondear' (4.57 queda 4.6)
+  const ESCALA_DEF = { min: 1.0, max: 5.0, aprobatoria: 3.0, decimales: 'cortar' };
 
   // ---------- utilidades ----------
   function valor(cell) {
@@ -195,11 +211,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   function normCodigo(s) { return String(s || '').trim().toUpperCase(); }
   function normGrupo(s) { return String(s || '').replace(/[°º\s]/g, '').toUpperCase(); }
   function redondear(x) { return Math.round(x * 10 + 1e-9) / 10; }
-  function promedio(arr) {
+  function cortar(x) { return Math.floor(x * 10 + 1e-9) / 10; }
+  function aUnDecimal(x, modo) { return modo === 'redondear' ? redondear(x) : cortar(x); }
+  function promedio(arr, modo) {
     const nums = arr.filter(n => typeof n === 'number');
     if (!nums.length) return null;
-    return redondear(nums.reduce((a, b) => a + b, 0) / nums.length);
+    return aUnDecimal(nums.reduce((a, b) => a + b, 0) / nums.length, modo || ESCALA_DEF.decimales);
   }
+  function valorHab(v) { const t = String(v == null ? '' : v).trim().toUpperCase(); return t === 'S' || t === 'R' || t === 'X' ? t : null; }
   function hoja(wb, nombre) {
     const n = nombre.toLowerCase();
     return wb.worksheets.find(w => w.name.trim().toLowerCase() === n);
@@ -207,14 +226,27 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   function fmt(n) { return typeof n === 'number' ? n.toFixed(1) : ''; }
 
   // ---------- lista maestra ----------
-  // Hoja "Alumnos": Código | Apellidos | Nombres | Grupo | Turno
-  // Hoja "Materias": Grupo | Código materia | Materia | Profesor(a)
+  // Hoja "Alumnos": Código | Apellidos | Nombres | Grupo | Turno | Cédula | Pasaporte (las dos últimas, opcionales)
+  // Hoja "Materias": Grupo | Código materia | Materia | Profesor(a). El orden de esta hoja es el orden de la boleta.
+  // Hoja "Grupos" (opcional): Grupo | Profesor(a) consejero(a) | Plan
+  function sinTilde(s) { return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+  function columnaPorTitulo(ws, patron, porDefecto) {
+    let col = 0;
+    ws.getRow(1).eachCell((c, n) => { if (!col && patron.test(sinTilde(texto(c)))) col = n; });
+    return col || porDefecto;
+  }
+  function planPorDefecto(grupo) {
+    const m = String(grupo || '').match(/\d{1,2}/); const g = m ? parseInt(m[0], 10) : 0;
+    return g >= 1 && g <= 9 ? 'Educación Básica General' : '';
+  }
   function leerMaestra(wb) {
     const problemas = [];
     const alumnos = new Map();
     const materias = [];
+    const infoGrupos = new Map();
     const hA = hoja(wb, 'Alumnos');
     if (!hA) throw new Error('La lista maestra no tiene la hoja "Alumnos".');
+    const colCed = columnaPorTitulo(hA, /^cedula/, 0), colPas = columnaPorTitulo(hA, /^pasaporte/, 0);
     hA.eachRow((row, r) => {
       if (r === 1) return;
       const codigo = normCodigo(texto(row.getCell(1)));
@@ -225,6 +257,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         nombres: texto(row.getCell(3)),
         grupo: texto(row.getCell(4)),
         turno: texto(row.getCell(5)),
+        cedula: colCed ? texto(row.getCell(colCed)) : '',
+        pasaporte: colPas ? texto(row.getCell(colPas)) : '',
       };
       if (alumnos.has(codigo)) problemas.push({ tipo: 'error', msg: `El código ${codigo} está repetido en la lista maestra (fila ${r}).` });
       alumnos.set(codigo, a);
@@ -239,14 +273,24 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         materias.push({ grupo, codigo, nombre: texto(row.getCell(3)), profesor: texto(row.getCell(4)) });
       });
     }
-    return { alumnos, materias, tieneMaterias: !!hM, problemas };
+    const hG = hoja(wb, 'Grupos');
+    if (hG) {
+      hG.eachRow((row, r) => {
+        if (r === 1) return;
+        const grupo = texto(row.getCell(1));
+        if (!grupo) return;
+        infoGrupos.set(normGrupo(grupo), { consejero: texto(row.getCell(2)), plan: texto(row.getCell(3)) });
+      });
+    }
+    return { alumnos, materias, tieneMaterias: !!hM, infoGrupos, problemas };
   }
 
   function gruposDe(maestra) {
     const g = new Map();
     for (const a of maestra.alumnos.values()) {
       const k = normGrupo(a.grupo);
-      if (!g.has(k)) g.set(k, { grupo: a.grupo, turno: a.turno, alumnos: [] });
+      const info = (maestra.infoGrupos && maestra.infoGrupos.get(k)) || {};
+      if (!g.has(k)) g.set(k, { grupo: a.grupo, turno: a.turno, consejero: info.consejero || '', plan: info.plan || planPorDefecto(a.grupo), alumnos: [] });
       g.get(k).alumnos.push(a);
     }
     for (const v of g.values()) v.alumnos.sort((x, y) => (x.apellidos + x.nombres).localeCompare(y.apellidos + y.nombres, 'es'));
@@ -376,25 +420,33 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   // ---------- hoja de asistencia (la agrega la app del profesor; es opcional) ----------
-  // d: { grupo, materia, profesor, anio, trimestre, diasClase:[d1,d2,d3], filas:[{codigo, nombre, ausencias:[a1,a2,a3], fechas}] }
+  // d: { grupo, materia, profesor, anio, trimestre, diasClase:[d1,d2,d3], filas:[{codigo, nombre, ausencias:[a1,a2,a3], tardanzas:[t1,t2,t3], fechas}] }
+  function cabeceraHoja(ws, ncol, titulo, sub, d) {
+    const navy = 'FF1F3864';
+    ws.mergeCells(1, 1, 1, ncol); ws.getCell('A1').value = 'Instituto Fermín Naudeau' + (d.practica ? ' · EJEMPLO (datos ficticios)' : '');
+    ws.getCell('A1').font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+    ws.getCell('A1').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: navy } };
+    ws.getCell('A1').alignment = { horizontal: 'center' };
+    ws.mergeCells(2, 1, 2, ncol); ws.getCell('A2').value = `${titulo} · Año lectivo ${d.anio || ''}`;
+    ws.getCell('A2').font = { bold: true, color: { argb: navy } }; ws.getCell('A2').alignment = { horizontal: 'center' };
+    sub.forEach(([r, l, v]) => { ws.mergeCells(`A${r}:B${r}`); ws.getCell(`A${r}`).value = l; ws.getCell(`A${r}`).font = { bold: true }; ws.getCell(`C${r}`).value = v; });
+  }
+  function anotarSistema(wb, kv) {
+    const sys = hoja(wb, 'SISTEMA'); if (!sys) return;
+    const ya = {}; sys.eachRow((row, r) => { ya[texto(row.getCell(1))] = r; });
+    let n = sys.rowCount;
+    Object.entries(kv).forEach(([k, v]) => { const r = ya[k] || ++n; sys.getCell(r, 1).value = k; sys.getCell(r, 2).value = v; });
+  }
   function agregarHojaAsistencia(wb, d) {
     const navy = 'FF1F3864', gris = 'FFF2F2F2';
     const vieja = hoja(wb, 'Asistencia'); if (vieja) wb.removeWorksheet(vieja.id);
     const ws = wb.addWorksheet('Asistencia', { views: [{ state: 'frozen', ySplit: PRIMERA_FILA - 1, showGridLines: false }] });
-    [6, 12, 40, 13, 13, 13, 46].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
-    ws.mergeCells('A1:G1'); ws.getCell('A1').value = 'Instituto Fermín Naudeau' + (d.practica ? ' · EJEMPLO (datos ficticios)' : '');
-    ws.getCell('A1').font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
-    ws.getCell('A1').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: navy } };
-    ws.getCell('A1').alignment = { horizontal: 'center' };
-    ws.mergeCells('A2:G2'); ws.getCell('A2').value = `Ausencias a clase · Año lectivo ${d.anio || ''}`;
-    ws.getCell('A2').font = { bold: true, color: { argb: navy } }; ws.getCell('A2').alignment = { horizontal: 'center' };
-    [[4, 'Materia:', d.materia], [5, 'Grupo:', d.grupo], [6, 'Profesor(a):', d.profesor || '']].forEach(([r, l, v]) => {
-      ws.mergeCells(`A${r}:B${r}`); ws.getCell(`A${r}`).value = l; ws.getCell(`A${r}`).font = { bold: true }; ws.getCell(`C${r}`).value = v;
-    });
-    ws.mergeCells('A7:G7');
-    ws.getCell('A7').value = 'Cuenta las clases de esta materia a las que el alumno faltó. Si el profesor no pasó lista un día de clase, ese día cuenta como presente.';
+    [6, 12, 40, 10, 10, 10, 10, 10, 10, 46].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+    cabeceraHoja(ws, 10, 'Ausencias y tardanzas', [[4, 'Materia:', d.materia], [5, 'Grupo:', d.grupo], [6, 'Profesor(a):', d.profesor || '']], d);
+    ws.mergeCells('A7:J7');
+    ws.getCell('A7').value = 'Cuenta las clases de esta materia a las que el alumno faltó o llegó tarde. Si el profesor no pasó lista un día de clase, ese día cuenta como presente.';
     ws.getCell('A7').font = { italic: true, size: 9, color: { argb: 'FF595959' } };
-    const hdr = ['Nº', 'Código', 'Apellidos y nombres', 'Ausencias I Trim.', 'Ausencias II Trim.', 'Ausencias III Trim.', `Fechas de ausencia (${TRIM[(d.trimestre || 1) - 1]})`];
+    const hdr = ['Nº', 'Código', 'Apellidos y nombres', 'Aus. I', 'Aus. II', 'Aus. III', 'Tar. I', 'Tar. II', 'Tar. III', `Fechas de ausencia (${TRIM[(d.trimestre || 1) - 1]})`];
     const borde = { style: 'thin', color: { argb: 'FFBFBFBF' } };
     hdr.forEach((h, i) => {
       const c = ws.getCell(PRIMERA_FILA - 2, i + 1); c.value = h;
@@ -411,41 +463,112 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (typeof v === 'number') c.value = v;
       c.font = { italic: true, bold: true }; c.alignment = { horizontal: 'center' };
     }
+    const num = (arr, t) => (arr && typeof arr[t] === 'number' ? arr[t] : null);
     d.filas.forEach((f, i) => {
       const r = PRIMERA_FILA + i;
-      const vals = [i + 1, f.codigo || '', f.nombre, ...[0, 1, 2].map(t => (f.ausencias && typeof f.ausencias[t] === 'number' ? f.ausencias[t] : null)), f.fechas || ''];
+      const vals = [i + 1, f.codigo || '', f.nombre, ...[0, 1, 2].map(t => num(f.ausencias, t)), ...[0, 1, 2].map(t => num(f.tardanzas, t)), f.fechas || ''];
       vals.forEach((v, j) => {
         const c = ws.getCell(r, j + 1);
         if (v !== null && v !== '') c.value = v;
         c.border = { top: borde, bottom: borde, left: borde, right: borde };
-        c.alignment = { horizontal: j === 2 || j === 6 ? 'left' : 'center', wrapText: j === 6 };
+        c.alignment = { horizontal: j === 2 || j === 9 ? 'left' : 'center', wrapText: j === 9 };
         if (j < 3) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: gris } };
       });
     });
     ws.pageSetup = { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 1 };
-    const sys = hoja(wb, 'SISTEMA');
-    if (sys) {
-      const kv = { asistencia_formato: FORMATO_ASIST, asistencia_trimestre: d.trimestre || 1 };
-      [0, 1, 2].forEach(t => { kv['dias_clase_' + (t + 1)] = d.diasClase && typeof d.diasClase[t] === 'number' ? d.diasClase[t] : ''; });
-      const ya = {}; sys.eachRow((row, r) => { ya[texto(row.getCell(1))] = r; });
-      let n = sys.rowCount;
-      Object.entries(kv).forEach(([k, v]) => { const r = ya[k] || ++n; sys.getCell(r, 1).value = k; sys.getCell(r, 2).value = v; });
-    }
+    const kv = { asistencia_formato: FORMATO_ASIST, asistencia_trimestre: d.trimestre || 1 };
+    [0, 1, 2].forEach(t => { kv['dias_clase_' + (t + 1)] = d.diasClase && typeof d.diasClase[t] === 'number' ? d.diasClase[t] : ''; });
+    anotarSistema(wb, kv);
     return ws;
   }
   // Lee la hoja de asistencia si viene. Devuelve null si el archivo no la trae.
   function leerAsistencia(wb, m) {
     const ws = hoja(wb, 'Asistencia');
-    if (!ws || m.asistencia_formato !== FORMATO_ASIST) return null;
-    const porCodigo = new Map();
+    if (!ws || (m.asistencia_formato !== FORMATO_ASIST && m.asistencia_formato !== 'IFN-ASIST-1')) return null;
+    const conTar = m.asistencia_formato === FORMATO_ASIST;
+    const num = cell => { const v = valor(cell); const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v; return typeof n === 'number' && !isNaN(n) ? n : null; };
+    const porCodigo = new Map(), tarPorCodigo = new Map();
     for (let r = PRIMERA_FILA; r <= ws.rowCount; r++) {
       const row = ws.getRow(r);
       const codigo = normCodigo(texto(row.getCell(2)));
       if (!codigo) continue;
-      porCodigo.set(codigo, [0, 1, 2].map(t => { const v = valor(row.getCell(4 + t)); const n = typeof v === 'string' ? Number(v) : v; return typeof n === 'number' && !isNaN(n) ? n : null; }));
+      porCodigo.set(codigo, [0, 1, 2].map(t => num(row.getCell(4 + t))));
+      tarPorCodigo.set(codigo, conTar ? [0, 1, 2].map(t => num(row.getCell(7 + t))) : [null, null, null]);
     }
     const dias = [1, 2, 3].map(t => { const n = Number(m['dias_clase_' + t]); return m['dias_clase_' + t] !== '' && m['dias_clase_' + t] !== undefined && !isNaN(n) ? n : null; });
-    return { porCodigo, diasClase: dias };
+    return { porCodigo, tarPorCodigo, conTardanzas: conTar, diasClase: dias };
+  }
+
+  // ---------- hoja de hábitos y actitudes (la agrega la app cuando el profesor es consejero del grupo) ----------
+  // d: { grupo, profesor, anio, trimestre, practica, filas:[{codigo, nombre, hab:[[12 valores S/R/X/null] x 3 trimestres], obs:['','','']}] }
+  function agregarHojaHabitos(wb, d) {
+    const navy = 'FF1F3864', gris = 'FFF2F2F2';
+    const vieja = hoja(wb, 'Hábitos'); if (vieja) wb.removeWorksheet(vieja.id);
+    const ws = wb.addWorksheet('Hábitos', { views: [{ showGridLines: false }] });
+    const nc = 3 + HABITOS.length + 1;
+    ws.getColumn(1).width = 5; ws.getColumn(2).width = 12; ws.getColumn(3).width = 34;
+    for (let c = 4; c < nc; c++) ws.getColumn(c).width = 6;
+    ws.getColumn(nc).width = 50;
+    cabeceraHoja(ws, nc, 'Hábitos y actitudes', [[4, 'Grupo:', d.grupo], [5, 'Consejero(a):', d.profesor || '']], d);
+    ws.mergeCells(6, 1, 6, nc);
+    ws.getCell('A6').value = 'S = Satisfactorio · R = Regular · X = No satisface. Lo llena el profesor consejero del grupo. La observación sale en la boleta, en el renglón del trimestre.';
+    ws.getCell('A6').font = { italic: true, size: 9, color: { argb: 'FF595959' } };
+    const borde = { style: 'thin', color: { argb: 'FFBFBFBF' } };
+    const kv = { habitos_formato: FORMATO_HAB, habitos_grupo: d.grupo, habitos_consejero: d.profesor || '', habitos_trimestre: d.trimestre || 1 };
+    let r = 8;
+    for (let t = 0; t < 3; t++) {
+      ws.mergeCells(r, 1, r, nc); ws.getCell(r, 1).value = TRIM[t];
+      ws.getCell(r, 1).font = { bold: true, size: 12, color: { argb: navy } };
+      r++;
+      kv['habitos_fila_' + (t + 1)] = r + 1;
+      const hdr = ['Nº', 'Código', 'Apellidos y nombres', ...HABITOS, 'Observación'];
+      hdr.forEach((h, i) => {
+        const c = ws.getCell(r, i + 1); c.value = h;
+        c.font = { bold: true, size: 9, color: { argb: 'FFFFFFFF' } };
+        c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: navy } };
+        c.alignment = i >= 3 && i < 3 + HABITOS.length ? { textRotation: 90, horizontal: 'center', vertical: 'bottom', wrapText: true } : { horizontal: 'center', vertical: 'middle', wrapText: true };
+      });
+      ws.getRow(r).height = 120;
+      r++;
+      d.filas.forEach((f, i) => {
+        const hab = (f.hab && f.hab[t]) || [];
+        const vals = [i + 1, f.codigo || '', f.nombre, ...HABITOS.map((_, k) => valorHab(hab[k])), (f.obs && f.obs[t]) || ''];
+        vals.forEach((v, j) => {
+          const c = ws.getCell(r, j + 1);
+          if (v !== null && v !== '') c.value = v;
+          c.border = { top: borde, bottom: borde, left: borde, right: borde };
+          c.alignment = { horizontal: j === 2 || j === nc - 1 ? 'left' : 'center', wrapText: j === nc - 1 };
+          if (j < 3) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: gris } };
+        });
+        r++;
+      });
+      r++;
+    }
+    ws.pageSetup = { orientation: 'landscape', fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 1 };
+    anotarSistema(wb, kv);
+    return ws;
+  }
+  // Devuelve null si el archivo no trae hábitos.
+  function leerHabitos(wb, m) {
+    const ws = hoja(wb, 'Hábitos') || hoja(wb, 'Habitos');
+    if (!ws || m.habitos_formato !== FORMATO_HAB) return null;
+    const porCodigo = new Map();
+    const conDatos = [false, false, false];
+    for (let t = 0; t < 3; t++) {
+      const ini = parseInt(m['habitos_fila_' + (t + 1)], 10);
+      if (!ini) continue;
+      for (let r = ini; r <= ws.rowCount; r++) {
+        const row = ws.getRow(r);
+        const codigo = normCodigo(texto(row.getCell(2)));
+        if (!codigo) { if (!texto(row.getCell(3))) break; continue; }
+        if (!porCodigo.has(codigo)) porCodigo.set(codigo, { hab: [[], [], []], obs: ['', '', ''] });
+        const reg = porCodigo.get(codigo);
+        reg.hab[t] = HABITOS.map((_, k) => valorHab(texto(row.getCell(4 + k))));
+        reg.obs[t] = texto(row.getCell(4 + HABITOS.length));
+        if (reg.hab[t].some(x => x) || reg.obs[t]) conDatos[t] = true;
+      }
+    }
+    return { porCodigo, grupo: m.habitos_grupo || m.grupo, consejero: m.habitos_consejero || m.profesor || '', conDatos };
   }
 
   function nombreArchivoPlantilla(grupo, codigoMateria, materia) {
@@ -485,18 +608,21 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       filas.push({ codigo, nombre: texto(row.getCell(3)), notas, fila: r });
     }
     const asist = leerAsistencia(wb, m);
-    if (asist) filas.forEach(f => { f.ausencias = asist.porCodigo.get(f.codigo) || [null, null, null]; });
+    if (asist) filas.forEach(f => { f.ausencias = asist.porCodigo.get(f.codigo) || [null, null, null]; f.tardanzas = asist.tarPorCodigo.get(f.codigo) || [null, null, null]; });
+    const habitos = leerHabitos(wb, m);
     return {
       ok: true, archivo: nombreArchivo,
       grupo: m.grupo, codigoMateria: normCodigo(m.codigo_materia), materia: m.materia,
       profesor: m.profesor, anio: m.anio, filas, problemas,
-      conAsistencia: !!asist, diasClase: asist ? asist.diasClase : null,
+      conAsistencia: !!asist, conTardanzas: !!(asist && asist.conTardanzas), diasClase: asist ? asist.diasClase : null,
+      habitos,
     };
   }
 
   // ---------- consolidar ----------
   function consolidar(maestra, archivos, trimestre, escala) {
-    const esc = escala || ESCALA_DEF;
+    const esc = Object.assign({}, ESCALA_DEF, escala || {});
+    const modo = esc.decimales;
     const T = trimestre; // 1..3
     const problemas = [];
     const grupos = gruposDe(maestra);
@@ -504,6 +630,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const notas = new Map();
     const materiasPorGrupo = new Map(); // grupoNorm -> Map(codigoMateria -> nombre)
     const vistos = new Map();
+    const habPorGrupo = new Map(); // grupoNorm -> { porCodigo, consejero, archivo }
 
     for (const m of maestra.materias) {
       const g = normGrupo(m.grupo);
@@ -524,6 +651,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (!grupos.has(g)) {
         problemas.push({ tipo: 'error', archivo: f.archivo, msg: `El grupo ${f.grupo} no existe en la lista maestra.` });
         continue;
+      }
+      if (f.habitos) {
+        if (habPorGrupo.has(g)) problemas.push({ tipo: 'aviso', archivo: f.archivo, msg: `Esta planilla también trae hábitos y actitudes de ${f.grupo}, pero ya se usaron los de ${habPorGrupo.get(g).archivo}. Solo el profesor consejero debe enviarlos.` });
+        else habPorGrupo.set(g, Object.assign({ archivo: f.archivo }, f.habitos));
       }
       if (maestra.tieneMaterias) {
         const lista = materiasPorGrupo.get(g);
@@ -553,7 +684,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           return 'fuera';
         });
         if (!notas.has(fila.codigo)) notas.set(fila.codigo, new Map());
-        notas.get(fila.codigo).set(f.codigoMateria, { materia: f.materia, notas: validas.map(n => (n === 'fuera' ? null : n)), ausencias: fila.ausencias || null });
+        notas.get(fila.codigo).set(f.codigoMateria, { materia: f.materia, notas: validas.map(n => (n === 'fuera' ? null : n)), ausencias: fila.ausencias || null, tardanzas: fila.tardanzas || null });
         for (let t = 0; t < T; t++) if (validas[t] === null) sinNota[t].push(`${a.apellidos}, ${a.nombres}`);
         for (let t = T; t < 3; t++) if (validas[t] !== null) adelantadas[t]++;
       }
@@ -583,39 +714,57 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     }
 
+    // hábitos y actitudes: los manda el profesor consejero desde la app
+    for (const [g, info] of grupos) {
+      const tieneMats = (materiasPorGrupo.get(g) || new Map()).size > 0;
+      if (!tieneMats) continue;
+      const h = habPorGrupo.get(g);
+      if (!h) { problemas.push({ tipo: 'aviso', msg: `No llegaron los hábitos y actitudes ni las observaciones de ${info.grupo}${info.consejero ? ` (consejero: ${info.consejero})` : ''}. Las boletas de ese grupo salen con esa parte en blanco, para llenarla a mano.` }); continue; }
+      const sinHab = info.alumnos.filter(a => { const r = h.porCodigo.get(a.codigo); return !r || !r.hab[T - 1] || r.hab[T - 1].some(x => !x); });
+      if (sinHab.length) problemas.push({ tipo: 'aviso', archivo: h.archivo, msg: `Hábitos de ${info.grupo} del ${TRIM[T - 1]}: ${sinHab.length === info.alumnos.length ? 'no vienen llenos para ningún alumno' : `incompletos para ${sinHab.map(a => `${a.apellidos}, ${a.nombres}`).join('; ')}`}.` });
+    }
+
     // boletas
     const boletas = [];
     for (const [g, info] of grupos) {
-      const mats = [...(materiasPorGrupo.get(g) || new Map()).entries()]
-        .sort((x, y) => x[1].localeCompare(y[1], 'es'));
+      // Orden de las asignaturas: el de la hoja Materias de la lista maestra (como en el boletín).
+      const mats = [...(materiasPorGrupo.get(g) || new Map()).entries()];
+      if (!maestra.tieneMaterias) mats.sort((x, y) => x[1].localeCompare(y[1], 'es'));
       if (!mats.length) continue;
+      const hab = habPorGrupo.get(g);
       for (const a of info.alumnos) {
         const na = notas.get(a.codigo) || new Map();
         const filas = mats.map(([cod, nom]) => {
           const reg = na.get(cod);
           const n = [0, 1, 2].map(t => (reg && t < T ? reg.notas[t] : null));
           const completo = n.every(x => typeof x === 'number');
-          const aus = [0, 1, 2].map(t => (reg && reg.ausencias && t < T && typeof reg.ausencias[t] === 'number' ? reg.ausencias[t] : null));
+          const de = arr => [0, 1, 2].map(t => (reg && arr && t < T && typeof arr[t] === 'number' ? arr[t] : null));
           return {
             codigo: cod, materia: nom, pendiente: !reg,
-            notas: n, ausencias: aus,
-            final: T === 3 && completo ? promedio(n) : null,
+            notas: n, ausencias: de(reg && reg.ausencias), tardanzas: de(reg && reg.tardanzas),
+            final: T === 3 && completo ? promedio(n, modo) : null,
           };
         });
-        // Ausencias: suma de las clases perdidas en las materias que trajeron asistencia
-        const ausTrim = [0, 1, 2].map(t => { const v = filas.map(f => f.ausencias[t]).filter(x => typeof x === 'number'); return v.length ? v.reduce((a, b) => a + b, 0) : null; });
+        // Ausencias y tardanzas: suma de las clases en las materias que trajeron asistencia
+        const suma = k => [0, 1, 2].map(t => { const v = filas.map(f => f[k][t]).filter(x => typeof x === 'number'); return v.length ? v.reduce((x, y) => x + y, 0) : null; });
+        const ausTrim = suma('ausencias'), tarTrim = suma('tardanzas');
         const conAus = ausTrim.some(x => x !== null);
-        const promTrim = [0, 1, 2].map(t => (t < T ? promedio(filas.map(f => f.notas[t])) : null));
+        const promTrim = [0, 1, 2].map(t => (t < T ? promedio(filas.map(f => f.notas[t]), modo) : null));
         const finales = filas.map(f => f.final);
-        const promFinal = T === 3 && finales.every(x => typeof x === 'number') ? promedio(finales) : null;
-        boletas.push({ alumno: a, grupo: info.grupo, turno: info.turno, trimestre: T, filas, promTrim, promFinal, aprobatoria: esc.aprobatoria, ausTrim, conAus });
+        const promFinal = T === 3 && finales.every(x => typeof x === 'number') ? promedio(finales, modo) : null;
+        const rh = hab && hab.porCodigo.get(a.codigo);
+        const habitos = [0, 1, 2].map(t => (rh && t < T ? rh.hab[t] || [] : []));
+        const observaciones = [0, 1, 2].map(t => (rh && t < T ? rh.obs[t] || '' : ''));
+        boletas.push({ alumno: a, grupo: info.grupo, turno: info.turno, plan: info.plan, consejero: info.consejero || (hab ? hab.consejero : ''),
+          trimestre: T, filas, promTrim, promFinal, aprobatoria: esc.aprobatoria, ausTrim, tarTrim, conAus, habitos, observaciones, conHabitos: !!rh });
       }
     }
     return { boletas, problemas, faltantes, grupos };
   }
 
   return {
-    FORMATO, FORMATO_ASIST, PRIMERA_FILA, TRIM, ESCALA_DEF, agregarHojaAsistencia, leerAsistencia,
+    FORMATO, FORMATO_ASIST, FORMATO_HAB, HABITOS, VALORES_HAB, PRIMERA_FILA, TRIM, ESCALA_DEF, agregarHojaAsistencia, leerAsistencia,
+    agregarHojaHabitos, leerHabitos, cortar, aUnDecimal, valorHab,
     leerMaestra, gruposDe, crearPlantilla, nombreArchivoPlantilla,
     leerArchivoProfesor, consolidar, redondear, promedio, fmt, normGrupo,
   };
@@ -730,13 +879,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   function nuevoEstado() {
     return {
       v: VERSION, profesor: '', anio: new Date().getFullYear() + (new Date().getMonth() >= 10 ? 1 : 0), trimestre: 1,
-      escala: { min: 1.0, max: 5.0, aprobatoria: 3.0 }, letra: 'normal',
+      escala: { min: 1.0, max: 5.0, aprobatoria: 3.0, decimales: 'cortar' }, letra: 'normal',
       salones: [], evals: {}, notas: {}, ultimoRespaldo: null, creado: Date.now(),
-      asist: {}, fechaEval: {}, inicioTrim: { 1: hoy() }, umbralAus: 5, bloqueoMin: 10,
+      asist: {}, fechaEval: {}, inicioTrim: { 1: hoy() }, umbralAus: 5, bloqueoMin: 10, habitos: {},
     };
   }
   function id() { return Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4); }
   function redondear(x) { return Math.round(x * 10 + 1e-9) / 10; }
+  // Como el boletín del IFN: el promedio se corta al décimo (4.57 queda 4.5). Con 'redondear' queda 4.6.
+  function aUnDecimal(x, modo) { return modo === 'redondear' ? redondear(x) : Math.floor(x * 10 + 1e-9) / 10; }
   function fmt(n) { return typeof n === 'number' ? n.toFixed(1) : ''; }
   function sinTildes(s) { return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, ''); }
   function claveMateria(m) { return sinTildes(m).trim().toLowerCase().replace(/\s+/g, ' '); }
@@ -792,7 +943,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         return {
           tipo: 'planilla', grupo: r.grupo, grado: g.grado, seccion: g.seccion, turno: m.turno || '',
           materia: r.materia || '', codigoMateria: r.codigoMateria || '', anio: r.anio,
-          alumnos: r.filas.map(f => Object.assign({ codigo: f.codigo }, partirNombre(f.nombre), { prev: f.notas.slice(), prevAus: f.ausencias ? f.ausencias.slice() : [null, null, null] })),
+          alumnos: r.filas.map(f => Object.assign({ codigo: f.codigo }, partirNombre(f.nombre), { prev: f.notas.slice(), prevAus: f.ausencias ? f.ausencias.slice() : [null, null, null], prevTar: f.tardanzas ? f.tardanzas.slice() : [null, null, null] })),
           prevDias: r.diasClase || null,
         };
       }
@@ -849,7 +1000,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
   function borrarSalon(st, salonId) {
     st.salones = st.salones.filter(s => s.id !== salonId);
-    delete st.notas[salonId]; if (st.asist) delete st.asist[salonId];
+    delete st.notas[salonId]; if (st.asist) delete st.asist[salonId]; if (st.habitos) delete st.habitos[salonId];
   }
   function materias(st) {
     const m = new Map();
@@ -906,7 +1057,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const v = notasDe(st, salon, e.id, T)[idx];
       if (typeof v === 'number') suma += v * e.pct; else faltan.push(e.nombre);
     });
-    return { valor: faltan.length ? null : redondear(suma / 100), faltan, porcentajes: true };
+    return { valor: faltan.length ? null : aUnDecimal(suma / 100, st.escala && st.escala.decimales), faltan, porcentajes: true };
   }
   function resumenSalon(st, salon) {
     const ev = evalsDe(st, salon.materia);
@@ -923,6 +1074,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     st.asist = st.asist || {}; st.fechaEval = st.fechaEval || {};
     st.inicioTrim = st.inicioTrim || {}; if (!st.inicioTrim[st.trimestre]) st.inicioTrim[st.trimestre] = hoy();
     if (!st.umbralAus) st.umbralAus = 5; if (!st.bloqueoMin) st.bloqueoMin = 10;
+    st.habitos = st.habitos || {}; st.escala = st.escala || { min: 1, max: 5, aprobatoria: 3 }; if (!st.escala.decimales) st.escala.decimales = 'cortar';
     st.salones.forEach(s => { if (!Array.isArray(s.dias) || !s.dias.length) s.dias = [1, 2, 3, 4, 5]; if (!s.desde) s.desde = hoy(); });
     st.v = VERSION; return st;
   }
@@ -943,19 +1095,31 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (sig && f >= sig) break;
       const r = reg[f];
       if (r && r.sinClase) continue;
-      if (r) { out.push({ fecha: f, auto: false, aus: r.aus || [] }); continue; }
-      if (f < h && tieneClase(salon, f)) out.push({ fecha: f, auto: true, aus: [] });
+      if (r) { out.push({ fecha: f, auto: false, aus: r.aus || [], tar: r.tar || [] }); continue; }
+      if (f < h && tieneClase(salon, f)) out.push({ fecha: f, auto: true, aus: [], tar: [] });
     }
     return out;
   }
-  function pasarLista(st, salon, f, ausentes) {
-    registros(st, salon)[f] = { aus: [...new Set(ausentes.map(Number))].sort((a, b) => a - b), t: trimDeFecha(st, f), hecho: Date.now() };
+  // ausentes y tardes: números de lista (desde 0). Quien está en las dos, cuenta como ausente.
+  function pasarLista(st, salon, f, ausentes, tardes) {
+    const aus = [...new Set((ausentes || []).map(Number))].sort((a, b) => a - b);
+    const tar = [...new Set((tardes || []).map(Number))].filter(i => !aus.includes(i)).sort((a, b) => a - b);
+    registros(st, salon)[f] = { aus, tar, t: trimDeFecha(st, f), hecho: Date.now() };
   }
-  function marcarAlumno(st, salon, f, idx, ausente) {
+  // estado: 'presente' | 'ausente' | 'tarde' (también acepta true = ausente, false = presente)
+  function marcarAlumno(st, salon, f, idx, estado) {
+    const e = estado === true ? 'ausente' : estado === false ? 'presente' : estado;
     const reg = registros(st, salon);
-    const r = reg[f] && !reg[f].sinClase ? reg[f] : { aus: [] };
-    const set = new Set(r.aus); if (ausente) set.add(Number(idx)); else set.delete(Number(idx));
-    pasarLista(st, salon, f, [...set]);
+    const r = reg[f] && !reg[f].sinClase ? reg[f] : { aus: [], tar: [] };
+    const i = Number(idx);
+    const aus = new Set(r.aus || []), tar = new Set(r.tar || []);
+    aus.delete(i); tar.delete(i);
+    if (e === 'ausente') aus.add(i); else if (e === 'tarde') tar.add(i);
+    pasarLista(st, salon, f, [...aus], [...tar]);
+  }
+  function estadoAlumnoDia(st, salon, f, idx) {
+    const l = listaDelDia(st, salon, f);
+    return l.aus.includes(idx) ? 'ausente' : (l.tar || []).includes(idx) ? 'tarde' : 'presente';
   }
   function marcarSinClase(st, salon, f, sinClase) {
     const reg = registros(st, salon);
@@ -964,23 +1128,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
   function listaDelDia(st, salon, f) {
     const r = registros(st, salon)[f];
-    if (r && r.sinClase) return { estado: 'sinClase', aus: [] };
-    if (r) return { estado: 'tomada', aus: r.aus || [] };
-    if (f < hoy() && tieneClase(salon, f)) return { estado: 'auto', aus: [] };
-    if (f === hoy()) return { estado: tieneClase(salon, f) ? 'pendiente' : 'noToca', aus: [] };
-    return { estado: 'noToca', aus: [] };
+    if (r && r.sinClase) return { estado: 'sinClase', aus: [], tar: [] };
+    if (r) return { estado: 'tomada', aus: r.aus || [], tar: r.tar || [] };
+    if (f < hoy() && tieneClase(salon, f)) return { estado: 'auto', aus: [], tar: [] };
+    if (f === hoy()) return { estado: tieneClase(salon, f) ? 'pendiente' : 'noToca', aus: [], tar: [] };
+    return { estado: 'noToca', aus: [], tar: [] };
   }
   // 'ausente' | 'presente' | 'sinLista' | 'sinClase' | null
   function asistenciaDe(st, salon, idx, f) {
     if (!f) return null;
     const l = listaDelDia(st, salon, f);
     if (l.estado === 'sinClase') return 'sinClase';
-    if (l.estado === 'tomada') return l.aus.includes(idx) ? 'ausente' : 'presente';
+    if (l.estado === 'tomada') return l.aus.includes(idx) ? 'ausente' : l.tar.includes(idx) ? 'tarde' : 'presente';
     if (l.estado === 'auto') return 'sinLista';
     return null;
   }
   function ausenciasAlumno(st, salon, idx, trim) {
     return diasDeClase(st, salon, trim).filter(d => d.aus.includes(idx)).map(d => d.fecha);
+  }
+  function tardanzasAlumno(st, salon, idx, trim) {
+    return diasDeClase(st, salon, trim).filter(d => (d.tar || []).includes(idx)).map(d => d.fecha);
   }
   function resumenAsistencia(st, salon, trim) {
     const T = trim || st.trimestre;
@@ -988,9 +1155,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const usarPrev = !dias.length && salon.prevDias && typeof salon.prevDias[T - 1] === 'number';
     const alumnos = salon.alumnos.map((a, i) => {
       let fechas = dias.filter(d => d.aus.includes(i)).map(d => d.fecha);
-      let aus = fechas.length;
+      let fechasTar = dias.filter(d => (d.tar || []).includes(i)).map(d => d.fecha);
+      let aus = fechas.length, tar = fechasTar.length;
       if (usarPrev && a.prevAus && typeof a.prevAus[T - 1] === 'number') { aus = a.prevAus[T - 1]; fechas = []; }
-      return { idx: i, aus, fechas };
+      if (usarPrev && a.prevTar && typeof a.prevTar[T - 1] === 'number') { tar = a.prevTar[T - 1]; fechasTar = []; }
+      return { idx: i, aus, tar, fechas, fechasTar };
     });
     const nDias = usarPrev ? salon.prevDias[T - 1] : dias.length;
     const umbral = st.umbralAus || 5;
@@ -1007,10 +1176,51 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       filas: salon.alumnos.map((a, i) => ({
         codigo: a.codigo || '', nombre: nombreCompleto(a),
         ausencias: res.map(r => (r.dias ? r.alumnos[i].aus : null)),
+        tardanzas: res.map(r => (r.dias ? r.alumnos[i].tar : null)),
         fechas: res[st.trimestre - 1].alumnos[i].fechas.map(fechaCorta).join(', '),
       })),
     };
   }
+
+  // ---------- hábitos y actitudes (los llena el profesor consejero del grupo) ----------
+  const HABITOS = ['Responsabilidad', 'Puntualidad', 'Honradez', 'Conciencia cívica', 'Organización del trabajo',
+    'Autod. y conf. en sí mismo', 'Iniciativa', 'Cooperación', 'Respeto a la propiedad ajena', 'Modales',
+    'Orden y aseo', 'Empleo del tiempo libre'];
+  const MAX_OBS = 140;
+  function habitosDe(st, salon, idx, trim) {
+    const T = trim || st.trimestre;
+    st.habitos = st.habitos || {};
+    const porSalon = st.habitos[salon.id] = st.habitos[salon.id] || {};
+    const porTrim = porSalon[T] = porSalon[T] || {};
+    const r = porTrim[idx] = porTrim[idx] || { h: HABITOS.map(() => null), obs: '' };
+    while (r.h.length < HABITOS.length) r.h.push(null);
+    return r;
+  }
+  function ponerHabito(st, salon, idx, k, v) { const r = habitosDe(st, salon, idx); r.h[k] = ['S', 'R', 'X'].includes(v) ? v : null; }
+  function ponerObs(st, salon, idx, txt) { habitosDe(st, salon, idx).obs = String(txt || '').replace(/\s+/g, ' ').trim().slice(0, MAX_OBS); }
+  function habitosCompletos(st, salon, idx, trim) { return habitosDe(st, salon, idx, trim).h.every(x => x); }
+  // Pone S en los rubros vacíos de todos los alumnos (no cambia lo que ya marcó)
+  function llenarConS(st, salon) {
+    let n = 0;
+    salon.alumnos.forEach((a, i) => { const r = habitosDe(st, salon, i); r.h.forEach((x, k) => { if (!x) { r.h[k] = 'S'; n++; } }); });
+    return n;
+  }
+  function resumenHabitos(st, salon, trim) {
+    const listos = salon.alumnos.filter((a, i) => habitosCompletos(st, salon, i, trim)).length;
+    const conObs = salon.alumnos.filter((a, i) => habitosDe(st, salon, i, trim).obs).length;
+    return { listos, conObs, total: salon.alumnos.length };
+  }
+  function datosHabitosExcel(st, salon) {
+    return {
+      grupo: salon.grupo, profesor: st.profesor, anio: st.anio, trimestre: st.trimestre, practica: salon.practica,
+      filas: salon.alumnos.map((a, i) => ({
+        codigo: a.codigo || '', nombre: nombreCompleto(a),
+        hab: [1, 2, 3].map(t => (((st.habitos || {})[salon.id] || {})[t] || {})[i] ? habitosDe(st, salon, i, t).h.slice() : []),
+        obs: [1, 2, 3].map(t => ((((st.habitos || {})[salon.id] || {})[t] || {})[i] || {}).obs || ''),
+      })),
+    };
+  }
+  function salonesConsejero(st) { return st.salones.filter(s => s.consejero); }
 
   // ---------- Excel ----------
   function limpioArchivo(s) { return sinTildes(s).replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, ''); }
@@ -1086,12 +1296,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       });
       hojaDetalle(wb, st, salon, 'Detalle evaluaciones');
       if (NotasCore.agregarHojaAsistencia) NotasCore.agregarHojaAsistencia(wb, Object.assign({ grupo: salon.grupo, materia: salon.materia, profesor: st.profesor, anio: st.anio, practica: salon.practica }, datosAsistenciaExcel(st, salon)));
+      if (salon.consejero && NotasCore.agregarHojaHabitos) NotasCore.agregarHojaHabitos(wb, datosHabitosExcel(st, salon));
       wb.views = [{ activeTab: 1 }];
     } else {
       wb = new ExcelJS.Workbook();
       wb.creator = 'App de notas del profesor';
       hojaDetalle(wb, st, salon, 'Notas');
       if (NotasCore && NotasCore.agregarHojaAsistencia) NotasCore.agregarHojaAsistencia(wb, Object.assign({ grupo: salon.grupo, materia: salon.materia, profesor: st.profesor, anio: st.anio, practica: salon.practica }, datosAsistenciaExcel(st, salon)));
+      if (salon.consejero && NotasCore && NotasCore.agregarHojaHabitos) NotasCore.agregarHojaHabitos(wb, datosHabitosExcel(st, salon));
     }
     return { wb, nombre: nombreExcel(st, salon) };
   }
@@ -1115,8 +1327,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     s.desde = sumarDias(hoy(), -14);
     if (!st.inicioTrim[st.trimestre] || st.inicioTrim[st.trimestre] > s.desde) st.inicioTrim[st.trimestre] = s.desde;
     const dias = diasDeClase(st, s).map(d => d.fecha);
-    const faltas = { 2: [3], 4: [3, 7], 6: [], 8: [3, 10] };
-    dias.forEach((f, k) => { if (faltas[k]) pasarLista(st, s, f, faltas[k]); });
+    const faltas = { 2: [3], 4: [3, 7], 6: [], 8: [3, 10] }, tardes = { 2: [5], 4: [], 6: [1, 5], 8: [] };
+    dias.forEach((f, k) => { if (faltas[k]) pasarLista(st, s, f, faltas[k], tardes[k]); });
     if (dias.length > 3) ponerFechaEval(st, s, evalsDe(st, s.materia)[0].id, dias[4] || dias[dias.length - 1]);
     return s;
   }
@@ -1128,7 +1340,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     nombreExcel, construirExcel, exportarRespaldo, importarRespaldo, cargarEjemplo,
     fijarReloj, iso, deIso, hoy, sumarDias, fechaLarga, fechaCorta, DIAS, DIAS_C, normalizar, trimDeFecha, tieneClase,
     diasDeClase, pasarLista, marcarAlumno, marcarSinClase, listaDelDia, asistenciaDe, ausenciasAlumno, resumenAsistencia,
-    fechaEvalDe, ponerFechaEval, datosAsistenciaExcel,
+    fechaEvalDe, ponerFechaEval, datosAsistenciaExcel, tardanzasAlumno, estadoAlumnoDia, aUnDecimal,
+    HABITOS, MAX_OBS, habitosDe, ponerHabito, ponerObs, habitosCompletos, llenarConS, resumenHabitos, datosHabitosExcel, salonesConsejero,
   };
 });
 
@@ -1302,6 +1515,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       ${btn('Pasar lista', 'asistencia', { c: 'pri', s: subLista, dis: sinSalones })}
       ${btn('Anotar notas', 'anotar', { c: 'pri grande', s: 'Después de calificar una evaluación', dis: sinSalones })}
       ${btn('Mis evaluaciones', 'evals', { s: 'Cuántas hay en el trimestre y cuánto vale cada una', dis: sinSalones })}
+      ${btn('Hábitos y observaciones', 'habitos', { s: L.salonesConsejero(st).length ? 'Consejero(a) de ' + L.salonesConsejero(st).map(x => esc(L.etiquetaSalon(x))).join(', ') : 'Solo si es profesor(a) consejero(a) de un grupo', dis: sinSalones })}
       ${btn('Mis salones', 'salones', { s: st.salones.length ? `${st.salones.length} salón(es)` : 'Cargue sus listas aquí' })}
       ${btn('Fin del trimestre: notas finales', 'excel', { s: 'Para pasarlas al SIACE o enviar el Excel', dis: sinSalones })}
       ${sesion.demo ? '' : btn('Copia de seguridad', 'respaldo')}
@@ -1323,6 +1537,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       <label>Días que le da clase a este salón</label>
       ${chipsDias(s.dias, 'toggleDiaSalon')}
       <p class="peque">Los días de clase en que no pase lista cuentan como todos presentes.</p>
+      ${btn(s.consejero ? '✓ Soy consejero(a) de este grupo' : 'Soy consejero(a) de este grupo', 'toggleConsejero', { c: s.consejero ? 'verde' : '', d: s.id, s: s.consejero ? 'Toque para quitarlo. Los hábitos que ya puso se guardan.' : 'Para poner los hábitos y actitudes y la observación de cada alumno' })}
       <div class="lista">${s.alumnos.map((a, i) => `<div class="r"><span class="i">${i + 1}</span><span class="t">${esc(L.nombreCompleto(a))}</span></div>`).join('')}</div>
       <p class="ayuda">El número de lista es el orden en que aparecen. Si falta o sobra un alumno, avise a secretaría y vuelva a cargar la lista.</p>
       ${btn('Borrar este salón', 'borrarSalon', { c: 'peligro', d: s.id })}
@@ -1373,7 +1588,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // --- asistencia
   function estadoTexto(st_, s, f) {
     const l = L.listaDelDia(st_, s, f);
-    if (l.estado === 'tomada') return l.aus.length ? `Lista pasada · ${l.aus.length === 1 ? '1 ausente' : l.aus.length + ' ausentes'}` : 'Lista pasada · nadie faltó';
+    if (l.estado === 'tomada') {
+      const partes = [l.aus.length ? (l.aus.length === 1 ? '1 ausente' : l.aus.length + ' ausentes') : 'nadie faltó'];
+      if (l.tar.length) partes.push(l.tar.length === 1 ? '1 tarde' : l.tar.length + ' tarde');
+      return 'Lista pasada · ' + partes.join(' · ');
+    }
     if (l.estado === 'auto') return 'No se pasó lista · quedaron todos presentes';
     if (l.estado === 'sinClase') return 'Día sin clase';
     if (l.estado === 'pendiente') return 'Todavía sin pasar lista';
@@ -1384,7 +1603,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const hoyS = st.salones.filter(s => L.tieneClase(s, h) || L.listaDelDia(st, s, h).estado === 'tomada');
     const otros = st.salones.filter(s => !hoyS.includes(s));
     return `${cab('Pasar lista', mayus(L.fechaLarga(h)))}<main>
-      <p class="ayuda">Todos empiezan presentes: solo toque a quien faltó. Si un día no pasa lista, al terminar el día quedan todos presentes, y luego lo puede corregir alumno por alumno.</p>
+      <p class="ayuda">Todos empiezan presentes: toque una vez a quien faltó y dos veces a quien llegó tarde. Si un día no pasa lista, al terminar el día quedan todos presentes, y luego lo puede corregir alumno por alumno.</p>
       ${hoyS.length ? '<label>Hoy le toca</label>' + hoyS.map(s => { const e = L.listaDelDia(st, s, h).estado; return btn(`${esc(L.etiquetaSalon(s))} · ${esc(s.materia)}`, 'abrirLista', { c: 'izq' + (e === 'tomada' || e === 'sinClase' ? ' verde' : ''), d: s.id, s: estadoTexto(st, s, h) }); }).join('') : '<div class="caja">Hoy no le toca ningún salón según sus horarios.</div>'}
       ${otros.length ? '<label>Otros salones</label>' + otros.map(s => btn(`${esc(L.etiquetaSalon(s))} · ${esc(s.materia)}`, 'asistSalon', { c: 'izq', d: s.id, s: 'Ver o corregir días anteriores' })).join('') : ''}
       ${hoyS.length ? `<p class="ayuda">Para corregir un día anterior o ver quién ha faltado, entre al salón desde «Días anteriores».</p>${hoyS.map(s => btn(`Días anteriores · ${esc(L.etiquetaSalon(s))} · ${esc(s.materia)}`, 'asistSalon', { c: 'izq', d: s.id })).join('')}` : ''}
@@ -1410,21 +1629,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       ${btn('Abrir ese día', 'abrirOtroDia')}
     </main>`;
   };
+  const MARCA = { presente: ['✓', ''], ausente: ['✗ Faltó', ' ausente'], tarde: ['Tarde', ' tarde'] };
   P.lista = () => {
     const s = salon(ui.salonId); if (!s) return P.asistencia();
     const f = ui.fecha, l = L.listaDelDia(st, s, f);
     const tomar = ui.modoLista === 'tomar';
     const aus = tomar ? ui.tmpAus : l.aus;
+    const tar = tomar ? (ui.tmpTar || []) : l.tar;
     let caja;
-    if (tomar) caja = `<div class="caja"><b>Todos empiezan presentes ✓</b>Toque el nombre de cada alumno que faltó.</div>`;
+    if (tomar) caja = `<div class="caja"><b>Todos empiezan presentes ✓</b>Toque una vez el nombre de quien faltó. Toque dos veces el de quien llegó tarde.</div>`;
     else if (l.estado === 'sinClase') caja = `<div class="caja av"><b>Marcado como día sin clase</b>No cuenta para la asistencia.</div>`;
-    else if (l.estado === 'auto') caja = `<div class="caja av"><b>Ese día no se pasó lista</b>Quedaron todos presentes. Si alguien faltó, toque su nombre y confirme.</div>`;
+    else if (l.estado === 'auto') caja = `<div class="caja av"><b>Ese día no se pasó lista</b>Quedaron todos presentes. Si alguien faltó o llegó tarde, toque su nombre y confirme.</div>`;
     else caja = `<div class="caja ok"><b>Lista pasada</b>Para cambiar a un alumno, toque su nombre y confirme.</div>`;
     const filas = l.estado === 'sinClase' && !tomar ? '' : `<div class="lista">${s.alumnos.map((a, i) => {
-      const f_ = aus.includes(i);
-      return `<div class="r${f_ ? ' ausente' : ''}" data-a="${tomar ? 'toggleAus' : 'corregirAus'}" data-d="${i}"><span class="i">${i + 1}</span><span class="t">${esc(L.nombreCompleto(a))}</span><span class="ck">${f_ ? '✗' : '✓'}</span></div>`;
+      const e = aus.includes(i) ? 'ausente' : tar.includes(i) ? 'tarde' : 'presente';
+      return `<div class="r${MARCA[e][1]}" data-a="${tomar ? 'toggleAus' : 'corregirAus'}" data-d="${i}"><span class="i">${i + 1}</span><span class="t">${esc(L.nombreCompleto(a))}</span><span class="ck">${MARCA[e][0]}</span></div>`;
     }).join('')}</div>`;
-    const resumen = aus.length ? `<div class="caja ${tomar ? 'av' : ''}"><b>${aus.length === 1 ? 'Faltó 1' : `Faltaron ${aus.length}`}</b>${aus.map(i => `Nº ${i + 1} ${esc(L.nombreCompleto(s.alumnos[i]))}`).join('<br>')}</div>` : (l.estado === 'sinClase' && !tomar ? '' : '<div class="caja">Nadie faltó.</div>');
+    const lineas = [];
+    if (aus.length) lineas.push(`<b>${aus.length === 1 ? 'Faltó 1' : `Faltaron ${aus.length}`}</b>${aus.map(i => `Nº ${i + 1} ${esc(L.nombreCompleto(s.alumnos[i]))}`).join('<br>')}`);
+    if (tar.length) lineas.push(`<b style="margin-top:${aus.length ? 8 : 0}px">${tar.length === 1 ? 'Llegó tarde 1' : `Llegaron tarde ${tar.length}`}</b>${tar.map(i => `Nº ${i + 1} ${esc(L.nombreCompleto(s.alumnos[i]))}`).join('<br>')}`);
+    const resumen = lineas.length ? `<div class="caja ${tomar ? 'av' : ''}">${lineas.join('')}</div>` : (l.estado === 'sinClase' && !tomar ? '' : '<div class="caja">Nadie faltó ni llegó tarde.</div>');
     return `${cab(`${L.etiquetaSalon(s)} · ${s.materia}`, mayus(L.fechaLarga(f)))}<main>
       ${caja}${filas}${resumen}
       ${tomar ? btn('Guardar la lista', 'guardarLista', { c: 'pri' }) : btn('Listo', 'volver', { c: 'pri' })}
@@ -1438,8 +1662,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     return `${cab('Quién ha faltado', `${L.etiquetaSalon(s)} · ${s.materia} · ${T()}`)}<main>
       <div class="caja"><b>${r.dias} ${r.dias === 1 ? 'día' : 'días'} de clase en el trimestre</b>${r.auto ? `${r.auto} sin pasar lista: cuentan como presentes.` : ''}</div>
       ${r.muchas.length ? `<div class="caja av"><b>Han faltado mucho (${r.umbral} o más)</b>${r.muchas.map(x => `Nº ${x.idx + 1} ${esc(L.nombreCompleto(s.alumnos[x.idx]))}: ${x.aus}`).join('<br>')}</div>` : `<div class="caja ok"><b>Nadie llega a ${r.umbral} ausencias</b>El aviso se puede cambiar en «Ajustes».</div>`}
-      <p class="peque">Toque un alumno para ver qué días faltó.</p>
-      <div class="lista">${r.alumnos.map(x => `<div class="r${x.aus >= r.umbral ? ' falta' : ''}" data-a="verFechasAus" data-d="${x.idx}"><span class="i">${x.idx + 1}</span><span class="t">${esc(L.nombreCompleto(s.alumnos[x.idx]))}</span><span class="v">${x.aus}</span></div>`).join('')}</div>
+      <p class="peque">Toque un alumno para ver qué días faltó o llegó tarde. Aus.: ausencias. Tar.: tardanzas.</p>
+      <div class="lista"><div class="r" style="cursor:default;font-weight:700;color:var(--gris)"><span class="i"></span><span class="t">Alumno</span><span class="v">Aus.</span><span class="v">Tar.</span></div>${r.alumnos.map(x => `<div class="r${x.aus >= r.umbral ? ' falta' : ''}" data-a="verFechasAus" data-d="${x.idx}"><span class="i">${x.idx + 1}</span><span class="t">${esc(L.nombreCompleto(s.alumnos[x.idx]))}</span><span class="v">${x.aus}</span><span class="v">${x.tar}</span></div>`).join('')}</div>
     </main>`;
   };
 
@@ -1621,16 +1845,18 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const s = salon(ui.salonId); if (!s) return P.excel();
     const r = L.resumenSalon(st, s);
     const ra = L.resumenAsistencia(st, s);
-    const filas = s.alumnos.map((a, i) => { const n = L.notaTrimestre(st, s, i); return { a, i, n, aus: ra.alumnos[i].aus }; });
+    const filas = s.alumnos.map((a, i) => { const n = L.notaTrimestre(st, s, i); return { a, i, n, aus: ra.alumnos[i].aus, tar: ra.alumnos[i].tar }; });
+    const rh = s.consejero ? L.resumenHabitos(st, s) : null;
     const pend = filas.filter(f => f.n.valor === null);
     return `${cab(`${L.etiquetaSalon(s)} · ${s.materia}`, T())}<main>
       ${!r.pctOk ? `<div class="caja mal"><b>Faltan los porcentajes</b>Las evaluaciones de esta materia no suman 100 %. Arréglelo en «Mis evaluaciones».</div>` :
         pend.length ? `<div class="caja av"><b>${pend.length} alumno(s) sin nota del trimestre</b>Les falta alguna evaluación: Nº ${pend.map(f => f.i + 1).join(', ')}. Puede armar el Excel igual; esas casillas quedan vacías.</div>` :
         `<div class="caja ok"><b>✓ Todo listo</b>${r.evals} evaluaciones · ${r.alumnos} alumnos.</div>`}
       ${ra.muchas.length ? `<div class="caja av"><b>Han faltado mucho (${ra.umbral} o más ausencias)</b>${ra.muchas.map(x => `Nº ${x.idx + 1} ${esc(L.nombreCompleto(s.alumnos[x.idx]))}: ${x.aus}`).join('<br>')}</div>` : ''}
-      <table class="tabla"><tr><th>Nº</th><th>Alumno</th><th class="c">Aus.</th><th class="c">Nota</th></tr>${filas.map(f => `<tr><td>${f.i + 1}</td><td>${esc(L.nombreCompleto(f.a))}</td><td class="c"${f.aus >= ra.umbral ? ' style="color:var(--dambar);font-weight:800"' : ''}>${f.aus}</td><td class="c" style="font-weight:800${f.n.valor !== null && f.n.valor < st.escala.aprobatoria ? ';color:var(--rojo)' : ''}">${f.n.valor === null ? '—' : L.fmt(f.n.valor)}</td></tr>`).join('')}</table>
-      <p class="peque">Aus.: ausencias en ${ra.dias} días de clase de este trimestre. Viajan en la hoja «Asistencia» del Excel.</p>
-      <p class="peque">Archivo: ${esc(L.nombreExcel(st, s))}${s.origen === 'planilla' ? '. Es la misma planilla de secretaría, con la nota del trimestre y las ausencias ya puestas.' : ''}</p>
+      <table class="tabla"><tr><th>Nº</th><th>Alumno</th><th class="c">Aus.</th><th class="c">Tar.</th><th class="c">Nota</th></tr>${filas.map(f => `<tr><td>${f.i + 1}</td><td>${esc(L.nombreCompleto(f.a))}</td><td class="c"${f.aus >= ra.umbral ? ' style="color:var(--dambar);font-weight:800"' : ''}>${f.aus}</td><td class="c">${f.tar}</td><td class="c" style="font-weight:800${f.n.valor !== null && f.n.valor < st.escala.aprobatoria ? ';color:var(--rojo)' : ''}">${f.n.valor === null ? '—' : L.fmt(f.n.valor)}</td></tr>`).join('')}</table>
+      <p class="peque">Aus.: ausencias. Tar.: tardanzas. Son de ${ra.dias} días de clase de este trimestre y viajan en la hoja «Asistencia» del Excel.</p>
+      ${rh ? `<div class="caja ${rh.listos === rh.total ? 'ok' : 'av'}"><b>Hábitos y actitudes: ${rh.listos} de ${rh.total} alumnos listos</b>Usted es consejero(a) de este grupo: el Excel lleva también la hoja «Hábitos» con las observaciones.</div>` : ''}
+      <p class="peque">Archivo: ${esc(L.nombreExcel(st, s))}${s.origen === 'planilla' ? '. Es la misma planilla de secretaría, con la nota del trimestre, las ausencias y las tardanzas ya puestas.' : ''}</p>
       ${btn('Pasar las notas al SIACE', 'verSiace', { c: 'pri', d: s.id, dis: !r.pctOk, s: 'Una por una, marcando las que ya copió' })}
       ${btn('Enviar el Excel por WhatsApp o correo', 'compartirExcel', { d: s.id, dis: !r.pctOk })}
       ${btn('Guardar el Excel aquí', 'descargarExcel', { d: s.id, dis: !r.pctOk })}
@@ -1656,6 +1882,50 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         return `<div class="r${f.n === null ? ' falta' : ''}" data-a="marcarCopiada" data-d="${f.i}" style="${ok ? 'opacity:.45' : ''}"><span class="i">${f.i + 1}</span><span class="t">${esc(L.nombreCompleto(f.a))}</span><span class="v${f.n !== null && f.n < st.escala.aprobatoria ? ' baja' : ''}" style="font-size:1.35em">${f.n === null ? '—' : L.fmt(f.n)}</span><span style="width:1.4em;text-align:center;font-weight:800;color:var(--verde)">${ok ? '✓' : ''}</span></div>`;
       }).join('')}</div>
       ${btn('Desmarcar todas', 'desmarcarCopiadas', { d: s.id })}
+    </main>`;
+  };
+
+  // --- hábitos y actitudes (profesor consejero)
+  const VAL_HAB = { S: 'Satisfactorio', R: 'Regular', X: 'No satisface' };
+  P.habitos = () => {
+    const cons = L.salonesConsejero(st);
+    if (!cons.length || ui.eligiendoConsejero) {
+      const grupos = []; const vistos = new Set();
+      st.salones.forEach(x => { if (!vistos.has(x.grupo)) { vistos.add(x.grupo); grupos.push(x); } });
+      return `${cab('Hábitos y observaciones', '¿De qué grupo es consejero(a)?')}<main>
+        <p class="ayuda">El profesor consejero pone en la boleta los hábitos y actitudes de cada alumno (S, R o X) y una observación por trimestre. Elija su grupo. Si no es consejero(a) de ningún grupo, no tiene que hacer nada aquí.</p>
+        ${grupos.map(x => btn(`${esc(L.etiquetaSalon(x))}`, 'elegirConsejero', { c: 'izq', d: x.id, s: `${x.alumnos.length} alumnos · lista de ${esc(x.materia)}` })).join('')}
+      </main>`;
+    }
+    if (cons.length > 1 && !ui.salonId) return `${cab('Hábitos y observaciones', T())}<main>${cons.map(x => { const r = L.resumenHabitos(st, x); return btn(esc(L.etiquetaSalon(x)), 'habSalon', { c: 'izq' + (r.listos === r.total ? ' verde' : ''), d: x.id, s: `${r.listos} de ${r.total} alumnos listos` }); }).join('')}${btn('Soy consejero(a) de otro grupo', 'otroConsejero')}</main>`;
+    return P.habSalon();
+  };
+  P.habSalon = () => {
+    const cons = L.salonesConsejero(st);
+    const s = salon(ui.salonId) && salon(ui.salonId).consejero ? salon(ui.salonId) : cons[0]; if (!s) return P.inicio();
+    ui.salonId = s.id;
+    const r = L.resumenHabitos(st, s);
+    return `${cab('Hábitos y observaciones', `${L.etiquetaSalon(s)} · ${T()}`)}<main>
+      <div class="caja ${r.listos === r.total ? 'ok' : ''}"><b>${r.listos} de ${r.total} alumnos listos</b>${r.conObs} con observación. Toque un alumno para marcar sus hábitos.</div>
+      ${r.listos < r.total ? btn('Poner S (Satisfactorio) en lo que falta', 'llenarS', { s: 'A todos los alumnos. Luego cambia solo los que no son S. No borra lo que ya marcó.' }) : ''}
+      <div class="lista">${s.alumnos.map((a, i) => { const h = L.habitosDe(st, s, i); const ok = h.h.every(x => x); const noS = h.h.filter(x => x && x !== 'S').length; return `<div class="r${ok ? '' : ' falta'}" data-a="habAlumno" data-d="${i}"><span class="i">${i + 1}</span><span class="t">${esc(L.nombreCompleto(a))}${h.obs ? ' ✎' : ''}</span><span class="est">${ok ? (noS ? `${noS} con R o X` : 'Todo S') : 'Falta'}</span></div>`; }).join('')}</div>
+      <p class="peque">Esto viaja a secretaría en la hoja «Hábitos» del Excel de ${esc(s.materia)} de este grupo («Fin del trimestre»).</p>
+      ${cons.length > 1 ? btn('Ver mis otros grupos', 'habitosGrupos') : btn('Soy consejero(a) de otro grupo también', 'otroConsejero')}
+    </main>`;
+  };
+  P.habAlumno = () => {
+    const s = salon(ui.salonId); if (!s) return P.inicio();
+    const i = ui.idx, a = s.alumnos[i], h = L.habitosDe(st, s, i);
+    return `${cab(`Nº ${i + 1} de ${s.alumnos.length}`, `${L.etiquetaSalon(s)} · Hábitos · ${T()}`)}<main>
+      <div class="nombre">${esc(L.nombreCompleto(a))}</div>
+      <p class="peque">S = Satisfactorio · R = Regular · X = No satisface</p>
+      <div class="habs">${L.HABITOS.map((nom, k) => `<div class="hab"><span class="hn">${esc(nom)}</span>${['S', 'R', 'X'].map(v => `<button class="hv${h.h[k] === v ? ' on ' + v : ''}" data-a="ponerHab" data-d="${k}|${v}" aria-label="${esc(nom)}: ${VAL_HAB[v]}">${v}</button>`).join('')}</div>`).join('')}</div>
+      ${btn('Todo S en este alumno', 'todoS', { s: 'Solo en los rubros que faltan' })}
+      <label for="obs">Observación del ${T()} (opcional)</label>
+      <textarea id="obs" maxlength="${L.MAX_OBS}" style="min-height:90px" placeholder="Ejemplo: Participa con entusiasmo en clase.">${esc(h.obs)}</textarea>
+      <p class="peque">Sale en la boleta, en el renglón del trimestre. Hasta ${L.MAX_OBS} letras.</p>
+      ${i < s.alumnos.length - 1 ? btn('Guardar y seguir con el Nº ' + (i + 2), 'habSiguiente', { c: 'pri' }) : btn('Guardar y terminar', 'habTerminar', { c: 'pri' })}
+      <div class="fila2">${i > 0 ? btn('◀ Anterior', 'habAnterior') : ''}${btn('Volver a la lista', 'habTerminar')}</div>
     </main>`;
   };
 
@@ -1688,7 +1958,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     ${sesion.demo ? '' : btn('Cambiar mi clave', 'cambiarClave')}
     ${sesion.demo ? '' : btn('Sacar un código de rescate nuevo', 'nuevoCodigo', { s: 'Si perdió el papel donde lo anotó' })}
     <hr>
-    <div class="caja"><b>Cómo se usa</b>1. En «Mis salones» cargue la lista de cada salón y marque qué días le da clase (una vez al año).<br>2. Cada clase, toque «Pasar lista» y marque solo a los que faltaron. Si se le olvida, ese día quedan todos presentes y lo corrige después.<br>3. En «Mis evaluaciones» ponga las evaluaciones del trimestre y su porcentaje.<br>4. Después de calificar, toque «Anotar notas», elija la evaluación, el grado, la sección y el día en que se hizo, y ponga la nota de cada alumno. La app le avisa si ese alumno faltó ese día.<br>5. Al final, en «Fin del trimestre», vea la nota final y las ausencias de cada alumno, páselas al SIACE o arme el Excel.<br><br><b>Anota fácil aquí, pasa rápido allá.</b></div>
+    <div class="caja"><b>Cómo se usa</b>1. En «Mis salones» cargue la lista de cada salón y marque qué días le da clase (una vez al año).<br>2. Cada clase, toque «Pasar lista» y marque solo a los que faltaron. Si se le olvida, ese día quedan todos presentes y lo corrige después.<br>3. En «Mis evaluaciones» ponga las evaluaciones del trimestre y su porcentaje.<br>4. Después de calificar, toque «Anotar notas», elija la evaluación, el grado, la sección y el día en que se hizo, y ponga la nota de cada alumno. La app le avisa si ese alumno faltó ese día.<br>5. Si es consejero(a) de un grupo, en «Hábitos y observaciones» marque S, R o X en cada rubro y escriba la observación del trimestre.<br>6. Al final, en «Fin del trimestre», vea la nota final y las ausencias de cada alumno, páselas al SIACE o arme el Excel.<br><br><b>Anota fácil aquí, pasa rápido allá.</b></div>
     ${btn('Abrir el salón de práctica', 'probar', { s: 'Con nombres inventados, para aprender sin miedo' })}
     ${sesion.demo ? '' : btn('Borrar mi entrada de este aparato', 'borrarTodo', { c: 'peligro' })}
   </main>`;
@@ -2088,35 +2358,66 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     cambiarFechaEval() { ir('fechaEval', { cambiando: true }); },
     // asistencia
     asistencia() { ir('asistencia'); },
-    abrirLista(d) { const h = L.hoy(); ir('lista', { salonId: d, fecha: h, modoLista: modoPara(salon(d), h), tmpAus: [] }); },
+    abrirLista(d) { const h = L.hoy(); ir('lista', { salonId: d, fecha: h, modoLista: modoPara(salon(d), h), tmpAus: [], tmpTar: [] }); },
     asistSalon(d) { ir('asistSalon', { salonId: d, todosLosDias: false }); },
-    abrirDia(f) { ir('lista', { fecha: f, modoLista: modoPara(salon(ui.salonId), f), tmpAus: [] }); },
+    abrirDia(f) { ir('lista', { fecha: f, modoLista: modoPara(salon(ui.salonId), f), tmpAus: [], tmpTar: [] }); },
     abrirOtroDia() { const v = document.getElementById('otroDia').value; if (!v || v > L.hoy()) { toast('Elija una fecha'); return; } acciones.abrirDia(v); },
     todosLosDias() { ui.todosLosDias = true; pintar(); },
-    toggleAus(d) { const i = Number(d); ui.tmpAus = ui.tmpAus.includes(i) ? ui.tmpAus.filter(x => x !== i) : [...ui.tmpAus, i].sort((a, b) => a - b); pintar(); },
+    // presente → faltó → llegó tarde → presente
+    toggleAus(d) {
+      const i = Number(d); ui.tmpTar = ui.tmpTar || [];
+      const orden = arr => arr.sort((a, b) => a - b);
+      if (ui.tmpAus.includes(i)) { ui.tmpAus = ui.tmpAus.filter(x => x !== i); ui.tmpTar = orden([...ui.tmpTar, i]); }
+      else if (ui.tmpTar.includes(i)) ui.tmpTar = ui.tmpTar.filter(x => x !== i);
+      else ui.tmpAus = orden([...ui.tmpAus, i]);
+      pintar();
+    },
     guardarLista() {
-      const s = salon(ui.salonId); L.pasarLista(st, s, ui.fecha, ui.tmpAus); guardar();
-      const n = ui.tmpAus.length; toast(n ? `Lista guardada: ${n === 1 ? '1 ausente' : n + ' ausentes'}` : 'Lista guardada: todos presentes'); volver();
+      const s = salon(ui.salonId); L.pasarLista(st, s, ui.fecha, ui.tmpAus, ui.tmpTar || []); guardar();
+      const n = ui.tmpAus.length, t = (ui.tmpTar || []).length;
+      const partes = [n ? (n === 1 ? '1 ausente' : n + ' ausentes') : (t ? '' : 'todos presentes'), t ? (t === 1 ? '1 tarde' : t + ' tarde') : ''].filter(Boolean);
+      toast('Lista guardada: ' + partes.join(', ')); volver();
     },
     corregirAus(d) {
       const s = salon(ui.salonId), i = Number(d), a = s.alumnos[i];
-      const aus = L.listaDelDia(st, s, ui.fecha).aus.includes(i);
-      modal(aus ? '¿Poner presente?' : '¿Marcar ausente?', `<span style="display:block;font-size:1.35em;font-weight:800;margin-bottom:6px">Nº ${i + 1} · ${esc(L.nombreCompleto(a))}</span>${aus ? 'Sí vino' : 'Faltó'} el ${esc(L.fechaLarga(ui.fecha))}.`, [{ t: aus ? 'Sí, vino' : 'Sí, faltó', a: 'corregirAusSi', c: 'pri', d: String(i) }, { t: 'No, dejarlo como estaba', a: 'cerrarModal' }]);
+      const e = L.estadoAlumnoDia(st, s, ui.fecha, i);
+      const ahora = { presente: 'vino a tiempo', ausente: 'faltó', tarde: 'llegó tarde' }[e];
+      const opciones = [['presente', 'Vino a tiempo'], ['ausente', 'Faltó'], ['tarde', 'Llegó tarde']].filter(([k]) => k !== e);
+      modal('¿Cambiar la asistencia?', `<span style="display:block;font-size:1.35em;font-weight:800;margin-bottom:6px">Nº ${i + 1} · ${esc(L.nombreCompleto(a))}</span>Ahora dice que ${ahora} el ${esc(L.fechaLarga(ui.fecha))}. ¿Qué pasó en realidad?`,
+        opciones.map(([k, t], n) => ({ t: 'Sí, ' + t.toLowerCase(), a: 'corregirAusSi', c: n === 0 ? 'pri' : '', d: `${i}|${k}` })).concat([{ t: 'No, dejarlo como estaba', a: 'cerrarModal' }]));
     },
     corregirAusSi(d) {
-      const s = salon(ui.salonId), i = Number(d);
-      const aus = L.listaDelDia(st, s, ui.fecha).aus.includes(i);
-      L.marcarAlumno(st, s, ui.fecha, i, !aus); guardar(); cerrarModal(); pintar();
-      toast(`Nº ${i + 1}: ${aus ? 'presente' : 'ausente'}`);
+      const s = salon(ui.salonId); const [iTxt, e] = String(d).split('|'); const i = Number(iTxt);
+      L.marcarAlumno(st, s, ui.fecha, i, e); guardar(); cerrarModal(); pintar();
+      toast(`Nº ${i + 1}: ${{ presente: 'presente', ausente: 'ausente', tarde: 'llegó tarde' }[e]}`);
     },
     sinClase() { modal('¿No hubo clase?', `Ese día no contará para la asistencia de ${esc(L.etiquetaSalon(salon(ui.salonId)))}.`, [{ t: 'Sí, no hubo clase', a: 'sinClaseSi', c: 'pri' }, { t: 'Cancelar', a: 'cerrarModal' }]); },
     sinClaseSi() { L.marcarSinClase(st, salon(ui.salonId), ui.fecha, true); guardar(); cerrarModal(); ui.modoLista = 'corregir'; pintar(); },
-    quitarSinClase() { const s = salon(ui.salonId); L.marcarSinClase(st, s, ui.fecha, false); guardar(); ui.modoLista = modoPara(s, ui.fecha); ui.tmpAus = []; pintar(); },
+    quitarSinClase() { const s = salon(ui.salonId); L.marcarSinClase(st, s, ui.fecha, false); guardar(); ui.modoLista = modoPara(s, ui.fecha); ui.tmpAus = []; ui.tmpTar = []; pintar(); },
     verAusencias(d) { ir('ausencias', { salonId: d }); },
     verFechasAus(d) {
-      const s = salon(ui.salonId), i = Number(d); const f = L.ausenciasAlumno(st, s, i);
-      modal(`Nº ${i + 1} · ${L.nombreCompleto(s.alumnos[i])}`, f.length ? `Faltó ${f.length === 1 ? '1 vez' : f.length + ' veces'} en este trimestre:<br>${f.map(x => esc(mayus(L.fechaLarga(x)))).join('<br>')}` : 'No ha faltado en este trimestre.', [{ t: 'Cerrar', a: 'cerrarModal', c: 'pri' }]);
+      const s = salon(ui.salonId), i = Number(d); const f = L.ausenciasAlumno(st, s, i), ft = L.tardanzasAlumno(st, s, i);
+      const txtAus = f.length ? `Faltó ${f.length === 1 ? '1 vez' : f.length + ' veces'} en este trimestre:<br>${f.map(x => esc(mayus(L.fechaLarga(x)))).join('<br>')}` : 'No ha faltado en este trimestre.';
+      const txtTar = ft.length ? `<br><br>Llegó tarde ${ft.length === 1 ? '1 vez' : ft.length + ' veces'}:<br>${ft.map(x => esc(mayus(L.fechaLarga(x)))).join('<br>')}` : '';
+      modal(`Nº ${i + 1} · ${esc(L.nombreCompleto(s.alumnos[i]))}`, txtAus + txtTar, [{ t: 'Cerrar', a: 'cerrarModal', c: 'pri' }]);
     },
+    // hábitos y actitudes
+    habitos() { ir('habitos', { salonId: null, eligiendoConsejero: false }); },
+    habitosGrupos() { reemplazar('habitos', { salonId: null, eligiendoConsejero: false }); },
+    otroConsejero() { ir('habitos', { salonId: null, eligiendoConsejero: true }); },
+    elegirConsejero(d) { const s = salon(d); s.consejero = true; guardar(); ui.pila = []; Object.assign(ui, { p: 'inicio' }); ir('habSalon', { salonId: d, eligiendoConsejero: false }); toast(`Consejero(a) de ${L.etiquetaSalon(s)}`); },
+    toggleConsejero(d) { const s = salon(d); s.consejero = !s.consejero; guardar(); pintar(); toast(s.consejero ? 'Marcado como consejero(a)' : 'Ya no es consejero(a) de este grupo'); },
+    habSalon(d) { ir('habSalon', { salonId: d }); },
+    habAlumno(d) { ir('habAlumno', { idx: Number(d) }); },
+    ponerHab(d) { const [k, v] = String(d).split('|'); leerObs(); L.ponerHabito(st, salon(ui.salonId), ui.idx, Number(k), v); guardar(); const y = window.scrollY; pintar(); window.scrollTo(0, y); },
+    todoS() { leerObs(); const s = salon(ui.salonId); const h = L.habitosDe(st, s, ui.idx); h.h.forEach((x, k) => { if (!x) h.h[k] = 'S'; }); guardar(); pintar(); },
+    habSiguiente() { leerObs(); guardar(); reemplazar('habAlumno', { idx: ui.idx + 1 }); },
+    habAnterior() { leerObs(); guardar(); reemplazar('habAlumno', { idx: ui.idx - 1 }); },
+    habTerminar() { leerObs(); guardar(); volver(); },
+    llenarS() {
+      modal('¿Poner S en lo que falta?', 'Se pone S (Satisfactorio) en cada rubro vacío de todos los alumnos. Lo que ya marcó no cambia. Después cambie solo los que llevan R o X.', [{ t: 'Sí, poner S', a: 'llenarSSi', c: 'pri' }, { t: 'Cancelar', a: 'cerrarModal' }]);
+    },
+    llenarSSi() { const n = L.llenarConS(st, salon(ui.salonId)); guardar(); cerrarModal(); pintar(); toast(n ? 'Listo: S en lo que faltaba' : 'Ya estaba todo marcado'); },
     umbral(d) { leerAjustes(); st.umbralAus = Number(d); guardar(); pintar(); },
     bloqueoMin(d) { leerAjustes(); st.bloqueoMin = Number(d); guardar(); pintar(); },
     tecla(d) { tecla(d); },
@@ -2164,6 +2465,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     borrarTodo() { modal('¿Borrar su entrada?', 'Se borran su clave, sus salones, la asistencia y las notas de este aparato. Guarde antes una copia si la necesita. No se puede deshacer.', [{ t: 'Sí, borrar todo', a: 'borrarTodoSi', c: 'peligro' }, { t: 'No', a: 'cerrarModal' }]); },
     async borrarTodoSi() { cerrarModal(); await cola; ui.perfilId = sesion.perfil.id; acciones.borrarEntradaSi(); },
   };
+  function leerObs() { const o = document.getElementById('obs'); if (o && ui.p === 'habAlumno') L.ponerObs(st, salon(ui.salonId), ui.idx, o.value); }
   function leerMat() { const m = document.getElementById('mat'); if (m && ui.borrador) ui.borrador.materia = m.value.trim(); }
   function leerEvals() { document.querySelectorAll('[data-ev]').forEach(inp => { const e = ui.edEvals[Number(inp.dataset.ev)]; if (e) e.nombre = inp.value; }); }
   function leerAjustes() {
